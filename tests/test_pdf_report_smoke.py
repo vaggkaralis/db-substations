@@ -143,6 +143,7 @@ def test_mv_sf6_company_template_labels():
     assert candidates
     template_path = candidates[0]
 
+    pytest.importorskip("docx")
     from docx import Document
     from docx.opc.exceptions import PackageNotFoundError
 
@@ -165,6 +166,7 @@ def test_mv_vacuum_company_template_labels():
     assert candidates
     template_path = candidates[0]
 
+    pytest.importorskip("docx")
     from docx import Document
     from docx.opc.exceptions import PackageNotFoundError
 
