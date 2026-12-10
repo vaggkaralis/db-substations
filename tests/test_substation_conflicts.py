@@ -72,6 +72,30 @@ def test_detect_duplicate_name_serial_and_missing_gate():
     assert "missing_hemizygos" in types
 
 
+def test_duplicate_serial_message_includes_element_names_and_ids():
+    conn = sqlite3.connect(":memory:")
+    _create_schema(conn)
+    conn.execute("INSERT INTO substations VALUES (1, 'Υποσταθμός 1')")
+    conn.executemany(
+        "INSERT INTO elements "
+        "(id,substation_id,element_type,name,serial_number,gate) "
+        "VALUES (?,1,'Διακόπτης ΜΤ',?,?,?)",
+        [
+            (1, "ΜΤ 1", "SN-SHARED", "ΠΥΛΗ 1"),
+            (2, "ΜΤ 2", "SN-SHARED", "ΠΥΛΗ 1"),
+        ],
+    )
+    conn.commit()
+
+    issues = detect_substation_conflicts(conn, 1)
+    duplicate_serial = next(
+        issue for issue in issues if issue["type"] == "duplicate_serial"
+    )
+
+    assert "ΜΤ 1 (ID 1)" in duplicate_serial["message"]
+    assert "ΜΤ 2 (ID 2)" in duplicate_serial["message"]
+
+
 def test_detect_gate_transformer_hv_and_main_mv_counts():
     conn = sqlite3.connect(":memory:")
     _create_schema(conn)
@@ -95,6 +119,44 @@ def test_detect_gate_transformer_hv_and_main_mv_counts():
     assert "gate_transformer_count" in types
     assert "gate_hv_breaker_count" in types
     assert "gate_main_mv_breaker_per_hemizygos" in types
+
+
+def test_missing_hemizygos_is_checked_per_gate_not_whole_substation():
+    conn = sqlite3.connect(":memory:")
+    _create_schema(conn)
+    conn.execute("INSERT INTO substations VALUES (1, 'Υποσταθμός 1')")
+    conn.executemany(
+        "INSERT INTO elements "
+        "(id,substation_id,element_type,name,serial_number,gate,hemizygos,is_main_switch) "
+        "VALUES (?,1,?,?,?,?,?,?)",
+        [
+            (1, "Διακόπτης ΜΤ", "MV-A1", "S1", "ΠΥΛΗ 1", "Ημιζυγός 1", 1),
+            (2, "Διακόπτης ΜΤ", "MV-A2", "S2", "ΠΥΛΗ 1", "", 0),
+            (3, "Διακόπτης ΜΤ", "MV-B1", "S3", "ΠΥΛΗ 2", "", 1),
+            (4, "Μετασχηματιστής 150/20KV", "T1", "S4", "ΠΥΛΗ 1", "", 0),
+            (5, "Μετασχηματιστής 150/20KV", "T2", "S5", "ΠΥΛΗ 2", "", 0),
+            (6, "Διακόπτης ΥΤ", "HV1", "S6", "ΠΥΛΗ 1", "", 1),
+            (7, "Διακόπτης ΥΤ", "HV2", "S7", "ΠΥΛΗ 2", "", 1),
+        ],
+    )
+    conn.commit()
+
+    issues = detect_substation_conflicts(conn, 1)
+    missing_hemi_ids = sorted(
+        issue["key"] for issue in issues if issue["type"] == "missing_hemizygos"
+    )
+
+    assert len(missing_hemi_ids) == 1
+    assert any(
+        "MV-A2" in issue["message"]
+        for issue in issues
+        if issue["type"] == "missing_hemizygos"
+    )
+    assert all(
+        "MV-B1" not in issue["message"]
+        for issue in issues
+        if issue["type"] == "missing_hemizygos"
+    )
 
 
 def test_interconnection_gate_does_not_require_transformer_or_hv():

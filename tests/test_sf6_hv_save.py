@@ -293,6 +293,7 @@ def test_measurement_toggle_auto_activates_when_sf6_value_is_entered():
         {"sf6_pressure_gauge_values": {"phase_a": widget}}, toggle
     )
 
+    widget.text = "2.5"
     widget.callbacks["text"](widget)
 
     assert toggle.active is True

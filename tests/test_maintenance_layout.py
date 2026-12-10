@@ -150,3 +150,34 @@ def test_maintenance_menu_uses_shared_comments_label(monkeypatch):
         )
         in texts
     )
+
+
+def test_maintenance_layout_work_is_coalesced():
+    from pathlib import Path
+
+    source = (
+        Path(__file__)
+        .resolve()
+        .parents[1]
+        .joinpath("DBrun.py")
+        .read_text(encoding="utf-8")
+    )
+
+    assert 'dynamic_layout_pending = {"value": False}' in source
+    assert "Clock.schedule_once(_apply_dynamic_layout, 0)" in source
+    assert 'custom_list_render_pending = {"value": False}' in source
+    assert "Clock.schedule_once(_defer_checklist_render, 0)" in source
+    assert "_defer_inline_checklist_render" in source
+    assert 'crew_section.bind(minimum_height=crew_section.setter("height"))' in source
+    assert (
+        'elements_container.bind(minimum_height=elements_container.setter("height"))'
+        in source
+    )
+    assert "content_layout.do_layout()" not in source
+    assert "parent_was_dismissed = bool(parent_popup)" in source
+    assert "Clock.schedule_once(lambda _dt: popup.open(), 0)" in source
+    assert (
+        "checklist_inline_container.bind(\n"
+        '            minimum_height=checklist_inline_container.setter("height")'
+        not in source
+    )

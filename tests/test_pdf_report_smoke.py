@@ -1,6 +1,8 @@
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from pdf_reports import MaintenanceReportGenerator
 
 
@@ -133,3 +135,85 @@ def test_generate_maintenance_report_smoke(tmp_path):
     assert Path(out).exists()
     assert Path(out).stat().st_size > 0
     conn.close()
+
+
+def test_mv_sf6_company_template_labels():
+    docs_dir = Path(__file__).resolve().parent.parent / "00_Assitive" / "docs"
+    candidates = sorted(docs_dir.glob("*SF6.docx"))
+    assert candidates
+    template_path = candidates[0]
+
+    from docx import Document
+    from docx.opc.exceptions import PackageNotFoundError
+
+    try:
+        document = Document(str(template_path))
+    except PackageNotFoundError:
+        pytest.skip("SF6 template path is not decodable in this runtime environment")
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "ΥΠΟΣΤΑΘΜΟΣ:" in text
+    assert "ΕΙΔΟΣ ΣΥΝΤΗΡΗΣΗΣ:" in text
+    assert "ΑΝΟΙΓΜΑΤΑ ΑΠΟ ΠΤΩΣΗ:" in text
+    assert "ΠΑΡΑΤΗΡΗΣΕΙΣ:" in text
+    assert "ΥΠΕΥΘΥΝΟΣ ΣΥΝΕΡΓΕΙΟΥ:" in text
+    assert "ΗΜΕΡΟΜΗΝΙΑ:" in text
+
+
+def test_mv_vacuum_company_template_labels():
+    docs_dir = Path(__file__).resolve().parent.parent / "00_Assitive" / "docs"
+    candidates = sorted(docs_dir.glob("*KENOY.docx"))
+    assert candidates
+    template_path = candidates[0]
+
+    from docx import Document
+    from docx.opc.exceptions import PackageNotFoundError
+
+    try:
+        document = Document(str(template_path))
+    except PackageNotFoundError:
+        pytest.skip("Vacuum template path is not decodable in this runtime environment")
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "ΥΠΟΣΤΑΘΜΟΣ:" in text
+    assert "ΕΙΔΟΣ ΣΥΝΤΗΡΗΣΗΣ:" in text
+    assert "ΑΝΟΙΓΜΑΤΑ ΑΠΟ ΠΤΩΣΗ:" in text
+    assert "ΤΥΠΟΣ:" in text
+    assert "ΑΡΙΘ.ΚΑΤΑΣΚΕΥΗΣ:" in text
+    assert "ΠΑΡΑΤΗΡΗΣΕΙΣ:" in text
+    assert "ΥΠΕΥΘΥΝΟΣ" in text
+    assert "ΗΜΕΡΟΜΗΝΙΑ:" in text
+
+
+def test_collect_company_report_attachments(tmp_path):
+    import sqlite3
+
+    from reports import collect_company_report_attachments
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE maintenance_report_paths (
+            maintenance_id INTEGER,
+            element_id INTEGER,
+            report_type TEXT,
+            report_path TEXT
+        )
+        """
+    )
+    first_pdf = tmp_path / "oil_CompanyFormat.pdf"
+    second_pdf = tmp_path / "vacuum_CompanyFormat.pdf"
+    first_pdf.write_bytes(b"%PDF-1.4\n")
+    second_pdf.write_bytes(b"%PDF-1.4\n")
+    conn.executemany(
+        "INSERT INTO maintenance_report_paths VALUES (?, ?, ?, ?)",
+        [
+            (10, 1, "pdf_company", str(first_pdf)),
+            (10, 2, "pdf_company", str(second_pdf)),
+            (10, 3, "pdf", str(tmp_path / "standard.pdf")),
+        ],
+    )
+
+    attachments = collect_company_report_attachments(conn, 10)
+
+    assert len(attachments) == 2
+    assert str(first_pdf) in attachments
+    assert str(second_pdf) in attachments

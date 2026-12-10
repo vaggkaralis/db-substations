@@ -34,6 +34,48 @@ def test_finish_build_shows_setup_before_integrity(monkeypatch):
     assert calls == ["wizard"]
 
 
+def test_finish_build_fast_launch_skips_setup_and_integrity(monkeypatch):
+    app = DBrun.SubstationApp()
+    app._launch_screen_name = "models_management"
+    calls = []
+
+    monkeypatch.setattr(DBrun, "get_current_user", lambda: {"id": 1, "name": "Tester"})
+    monkeypatch.setattr(
+        app,
+        "_needs_first_time_setup",
+        lambda: calls.append("setup") or True,
+    )
+    monkeypatch.setattr(
+        app,
+        "_check_db_compatibility",
+        lambda: calls.append("compatibility") or True,
+    )
+    monkeypatch.setattr(
+        app,
+        "_check_db_integrity",
+        lambda: calls.append("integrity") or True,
+    )
+    monkeypatch.setattr(
+        app,
+        "_start_parent_exit_watcher",
+        lambda: calls.append("watcher"),
+    )
+    monkeypatch.setattr(
+        app,
+        "_open_launch_screen_after_login",
+        lambda *_args: calls.append("open-screen"),
+    )
+    monkeypatch.setattr(
+        DBrun.Clock,
+        "schedule_once",
+        lambda callback, _delay: (calls.append("scheduled"), callback()),
+    )
+
+    app._finish_build()
+
+    assert calls == ["watcher", "scheduled", "open-screen"]
+
+
 def test_check_db_integrity_skips_when_db_missing(monkeypatch, tmp_path):
     app = DBrun.SubstationApp()
     missing_db = tmp_path / "substations.db"

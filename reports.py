@@ -1,11 +1,13 @@
 import importlib
 import hashlib
+import datetime
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import shutil
+import time
 import webbrowser
 
 from pdf_reports import generate_sf6_leak_report
@@ -212,7 +214,22 @@ def _short_temp_open_copy(path: str, *, existing_path: str | None = None) -> str
     temp_dir = os.path.join(tempfile.gettempdir(), "dbsub_open")
     os.makedirs(temp_dir, exist_ok=True)
     temp_path = os.path.join(temp_dir, f"open_{digest}{suffix}")
-    shutil.copy2(source_path, temp_path)
+    last_error = None
+    for _attempt in range(5):
+        try:
+            shutil.copy2(source_path, temp_path)
+            return temp_path
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.12)
+        except OSError as exc:
+            last_error = exc
+            if os.name == "nt" and getattr(exc, "winerror", None) in {5, 32}:
+                time.sleep(0.12)
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
     return temp_path
 
 
@@ -777,6 +794,602 @@ def generate_pdf_report(app, maintenance_id, element_id, element_name):
         show_message_popup(S["TITLES"]["ERROR"], f"Αποτυχία δημιουργίας PDF:\n{str(e)}")
 
 
+def _is_mv_oil_breaker(app, element_id):
+    cursor = app.conn.cursor()
+    cursor.execute(
+        "SELECT element_type, breaker_category FROM elements WHERE id=?",
+        (element_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return False
+    element_type = row[0] if isinstance(row, (tuple, list)) else row["element_type"]
+    breaker_category = (
+        row[1] if isinstance(row, (tuple, list)) else row["breaker_category"]
+    )
+    element_type_lower = str(element_type or "").casefold()
+    category_lower = str(breaker_category or "").strip().casefold()
+    is_mv = "μτ" in element_type_lower or " mv " in f" {element_type_lower} "
+    is_oil = category_lower in {"oil", "ελαίου", "πτωχού ελαίου"}
+    return is_mv and is_oil
+
+
+def _is_mv_sf6_breaker(app, element_id):
+    cursor = app.conn.cursor()
+    cursor.execute(
+        "SELECT element_type, breaker_category FROM elements WHERE id=?",
+        (element_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return False
+    element_type = row[0] if isinstance(row, (tuple, list)) else row["element_type"]
+    breaker_category = (
+        row[1] if isinstance(row, (tuple, list)) else row["breaker_category"]
+    )
+    element_type_lower = str(element_type or "").casefold()
+    category_lower = str(breaker_category or "").strip().casefold()
+    is_mv = "μτ" in element_type_lower or " mv " in f" {element_type_lower} "
+    is_sf6 = "sf6" in category_lower
+    return is_mv and is_sf6
+
+
+def _is_mv_vacuum_breaker(app, element_id):
+    cursor = app.conn.cursor()
+    cursor.execute(
+        "SELECT element_type, breaker_category FROM elements WHERE id=?",
+        (element_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return False
+    element_type = row[0] if isinstance(row, (tuple, list)) else row["element_type"]
+    breaker_category = (
+        row[1] if isinstance(row, (tuple, list)) else row["breaker_category"]
+    )
+    element_type_lower = str(element_type or "").casefold()
+    category_lower = str(breaker_category or "").strip().casefold()
+    is_mv = "μτ" in element_type_lower or " mv " in f" {element_type_lower} "
+    is_vacuum = category_lower in {"vacuum", "κενού", "κενου"}
+    return is_mv and is_vacuum
+
+
+def _company_report_output_path(
+    app,
+    maintenance_id,
+    element_id,
+    gate_value,
+    element_name=None,
+):
+    from report_sync import get_or_prompt_report_path
+
+    path_info = get_or_prompt_report_path(
+        app.conn,
+        maintenance_id=maintenance_id,
+        element_id=element_id,
+        gate_value=gate_value,
+        db_path=getattr(app, "db_path", None),
+    )
+    if path_info.get("error"):
+        raise RuntimeError(path_info["error"])
+    base_path = path_info["path"]
+    if not element_name:
+        cursor = app.conn.cursor()
+        cursor.execute(
+            "SELECT name FROM elements WHERE id=?",
+            (element_id,),
+        )
+        row = cursor.fetchone()
+        element_name = (
+            row[0]
+            if row and isinstance(row, (tuple, list))
+            else (row["name"] if row else None)
+        )
+
+    cursor = app.conn.cursor()
+    cursor.execute(
+        """
+        SELECT m.date_time, s.name
+        FROM maintenance m
+        JOIN substations s ON s.id = m.substation_id
+        WHERE m.id=?
+        """,
+        (maintenance_id,),
+    )
+    maintenance_row = cursor.fetchone()
+    maintenance_date = (
+        maintenance_row[0]
+        if maintenance_row and isinstance(maintenance_row, (tuple, list))
+        else (maintenance_row["date_time"] if maintenance_row else None)
+    )
+    substation_name = (
+        maintenance_row[1]
+        if maintenance_row and isinstance(maintenance_row, (tuple, list))
+        else (maintenance_row["name"] if maintenance_row else None)
+    )
+
+    date_text = str(maintenance_date or "").strip()[:10]
+    try:
+        date_text = datetime.datetime.strptime(
+            date_text,
+            "%Y-%m-%d",
+        ).strftime("%Y%m%d")
+    except Exception:
+        date_text = re.sub(r"[^\d]", "", date_text)[:8] or "ΗΜΕΡΟΜΗΝΙΑ"
+
+    def safe_name(value):
+        text = str(value or "").strip()
+        text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text)
+        text = re.sub(r"\s+", " ", text).strip(" .")
+        return text or "-"
+
+    output_dir = os.path.dirname(os.path.abspath(base_path))
+    file_name = (
+        f"{safe_name(date_text)}_{safe_name(substation_name)}_"
+        f"{safe_name(element_name)}.pdf"
+    )
+    return os.path.join(output_dir, file_name)
+
+
+def collect_company_report_attachments(conn, maintenance_id):
+    """Collect all existing company-format PDF reports for a maintenance."""
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT mrp.report_path
+        FROM maintenance_report_paths mrp
+        WHERE mrp.maintenance_id = ?
+          AND mrp.report_type = 'pdf_company'
+        ORDER BY mrp.element_id
+        """,
+        (maintenance_id,),
+    )
+    attachment_paths = []
+    seen = set()
+    for row in cursor.fetchall() or []:
+        path = row[0] if isinstance(row, (tuple, list)) else row["report_path"]
+        existing_path = _win_existing_path(path)
+        if not existing_path:
+            continue
+        normalized = os.path.normcase(os.path.abspath(existing_path))
+        if normalized in seen:
+            continue
+        if os.path.splitext(existing_path)[1].lower() == ".pdf":
+            seen.add(normalized)
+            attachment_paths.append(existing_path)
+    return attachment_paths
+
+
+def generate_mv_oil_company_report(
+    app,
+    maintenance_id,
+    element_id,
+    element_name,
+    *,
+    allow_existing=False,
+):
+    """Generate the official MV 20 kV oil-breaker PDF in company Word layout."""
+    try:
+        if not _is_mv_oil_breaker(app, element_id):
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                "Η εταιρική αναφορά PDF είναι διαθέσιμη προς το παρόν μόνο για διακόπτες ΜΤ λαδιού.",
+            )
+            return None
+
+        cursor = app.conn.cursor()
+        cursor.execute("SELECT gate FROM elements WHERE id=?", (element_id,))
+        row = cursor.fetchone()
+        gate_value = (
+            row[0]
+            if row and isinstance(row, (tuple, list))
+            else (row["gate"] if row else None)
+        )
+        output_path = _company_report_output_path(
+            app,
+            maintenance_id,
+            element_id,
+            gate_value,
+            element_name,
+        )
+
+        if os.path.exists(output_path) and not allow_existing:
+
+            def replace_existing():
+                generate_mv_oil_company_report(
+                    app,
+                    maintenance_id,
+                    element_id,
+                    element_name,
+                    allow_existing=True,
+                )
+
+            show_confirm(
+                S["TITLES"].get("CONFIRM", "Επιβεβαίωση"),
+                f"Η εταιρική αναφορά υπάρχει ήδη:\n{output_path}\n\nΘέλετε αντικατάσταση;",
+                yes_callback=replace_existing,
+                yes_text="ΑΝΤΙΚΑΤΑΣΤΑΣΗ",
+                no_text="ΑΚΥΡΩΣΗ",
+            )
+            return output_path
+
+        from pdf_reports import generate_mv_oil_company_report as generate_company_pdf
+
+        template_path = os.path.join(
+            os.path.dirname(__file__),
+            "00_Assitive",
+            "docs",
+            "ΔΙΑΚΟΠΤΕΣ 20ΚV ΛΑΔΙΟΥ.docx",
+        )
+        generated_path = generate_company_pdf(
+            app.conn,
+            maintenance_id,
+            element_id,
+            output_path,
+            template_path=template_path,
+        )
+
+        from onedrive_hybrid_storage import upsert_maintenance_report_path
+
+        upsert_maintenance_report_path(
+            app.conn,
+            maintenance_id=maintenance_id,
+            element_id=element_id,
+            report_type="pdf_company",
+            report_path=generated_path,
+        )
+        app.conn.commit()
+
+        show_message_popup(
+            "Εταιρική Αναφορά PDF",
+            f'Δημιουργήθηκε η εταιρική αναφορά PDF για το στοιχείο "{element_name}".\n\n'
+            f"Αποθηκεύτηκε στο:\n{generated_path}",
+            callback=lambda: open_file(generated_path),
+        )
+        return generated_path
+    except Exception as exc:
+        show_message_popup(
+            S["TITLES"].get("ERROR", "Σφάλμα"),
+            f"Αποτυχία δημιουργίας εταιρικής αναφοράς PDF:\n{str(exc)}",
+        )
+        return None
+
+
+def generate_mv_company_report(
+    app,
+    maintenance_id,
+    element_id,
+    element_name,
+    *,
+    allow_existing=False,
+):
+    """Generate the appropriate MV company PDF: oil, SF6 or vacuum."""
+    try:
+        if _is_mv_oil_breaker(app, element_id):
+            return generate_mv_oil_company_report(
+                app,
+                maintenance_id,
+                element_id,
+                element_name,
+                allow_existing=allow_existing,
+            )
+        is_sf6 = _is_mv_sf6_breaker(app, element_id)
+        is_vacuum = _is_mv_vacuum_breaker(app, element_id)
+        if not is_sf6 and not is_vacuum:
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                "Η εταιρική αναφορά PDF δεν έχει υλοποιηθεί για αυτόν τον τύπο διακόπτη.",
+            )
+            return None
+
+        cursor = app.conn.cursor()
+        cursor.execute("SELECT gate FROM elements WHERE id=?", (element_id,))
+        row = cursor.fetchone()
+        gate_value = (
+            row[0]
+            if row and isinstance(row, (tuple, list))
+            else (row["gate"] if row else None)
+        )
+        output_path = _company_report_output_path(
+            app,
+            maintenance_id,
+            element_id,
+            gate_value,
+            element_name,
+        )
+
+        if os.path.exists(output_path) and not allow_existing:
+
+            def replace_existing():
+                generate_mv_company_report(
+                    app,
+                    maintenance_id,
+                    element_id,
+                    element_name,
+                    allow_existing=True,
+                )
+
+            show_confirm(
+                S["TITLES"].get("CONFIRM", "Επιβεβαίωση"),
+                f"Η εταιρική αναφορά υπάρχει ήδη:\n{output_path}\n\nΘέλετε αντικατάσταση;",
+                yes_callback=replace_existing,
+                yes_text="ΑΝΤΙΚΑΤΑΣΤΑΣΗ",
+                no_text="ΑΚΥΡΩΣΗ",
+            )
+            return output_path
+
+        if is_sf6:
+            from pdf_reports import (
+                generate_mv_sf6_company_report as generate_company_pdf,
+            )
+
+            template_path = os.path.join(
+                os.path.dirname(__file__),
+                "00_Assitive",
+                "docs",
+                "ΔΙΑΚΟΠΤΕΣ 20ΚV SF6.docx",
+            )
+        else:
+            from pdf_reports import (
+                generate_mv_vacuum_company_report as generate_company_pdf,
+            )
+
+            template_path = os.path.join(
+                os.path.dirname(__file__),
+                "00_Assitive",
+                "docs",
+                "ΔΙΑΚΟΠΤΕΣ 20ΚV KENOY.docx",
+            )
+
+        generated_path = generate_company_pdf(
+            app.conn,
+            maintenance_id,
+            element_id,
+            output_path,
+            template_path=template_path,
+        )
+
+        from onedrive_hybrid_storage import upsert_maintenance_report_path
+
+        upsert_maintenance_report_path(
+            app.conn,
+            maintenance_id=maintenance_id,
+            element_id=element_id,
+            report_type="pdf_company",
+            report_path=generated_path,
+        )
+        app.conn.commit()
+        show_message_popup(
+            "Εταιρική Αναφορά PDF",
+            f'Δημιουργήθηκε η εταιρική αναφορά PDF για το στοιχείο "{element_name}".\n\n'
+            f"Αποθηκεύτηκε στο:\n{generated_path}",
+            callback=lambda: open_file(generated_path),
+        )
+        return generated_path
+    except Exception as exc:
+        show_message_popup(
+            S["TITLES"].get("ERROR", "Σφάλμα"),
+            f"Αποτυχία δημιουργίας εταιρικής αναφοράς PDF:\n{str(exc)}",
+        )
+        return None
+
+
+def generate_mv_oil_company_reports_for_maintenance(app, maintenance_id):
+    """Generate company-format reports for all MV oil breakers in a maintenance."""
+    cursor = app.conn.cursor()
+    cursor.execute(
+        """
+        SELECT e.id, e.name
+        FROM maintenance_elements me
+        JOIN elements e ON e.id = me.element_id
+        WHERE me.maintenance_id = ?
+        ORDER BY e.gate, e.name
+        """,
+        (maintenance_id,),
+    )
+    candidates = [
+        (
+            row[0] if isinstance(row, (tuple, list)) else row["id"],
+            row[1] if isinstance(row, (tuple, list)) else row["name"],
+        )
+        for row in (cursor.fetchall() or [])
+        if _is_mv_oil_breaker(
+            app,
+            row[0] if isinstance(row, (tuple, list)) else row["id"],
+        )
+    ]
+
+    if not candidates:
+        show_message_popup(
+            "Εταιρικές Αναφορές",
+            "Δεν υπάρχουν διακόπτες ΜΤ λαδιού σε αυτή τη συντήρηση.",
+        )
+        return
+
+    generated = 0
+    failed = []
+    for element_id, element_name in candidates:
+        try:
+            path = generate_mv_oil_company_report(
+                app,
+                maintenance_id,
+                element_id,
+                element_name,
+                allow_existing=True,
+            )
+            if path:
+                generated += 1
+        except Exception as exc:
+            failed.append(f"{element_name}: {exc}")
+
+    message = f"Δημιουργήθηκαν {generated} εταιρικές αναφορές διακοπτών ΜΤ λαδιού."
+    if failed:
+        message += "\n\nΑποτυχίες:\n" + "\n".join(failed[:10])
+    show_message_popup("Εταιρικές Αναφορές", message)
+
+
+def generate_mv_company_reports_for_maintenance(app, maintenance_id):
+    """Generate OIL/SF6/Vacuum MV company reports according to each category."""
+    cursor = app.conn.cursor()
+    cursor.execute(
+        """
+        SELECT e.id, e.name
+        FROM maintenance_elements me
+        JOIN elements e ON e.id = me.element_id
+        WHERE me.maintenance_id = ?
+        ORDER BY e.gate, e.name
+        """,
+        (maintenance_id,),
+    )
+    rows = cursor.fetchall() or []
+    candidates = []
+    for row in rows:
+        element_id = row[0] if isinstance(row, (tuple, list)) else row["id"]
+        element_name = row[1] if isinstance(row, (tuple, list)) else row["name"]
+        if (
+            _is_mv_oil_breaker(app, element_id)
+            or _is_mv_sf6_breaker(app, element_id)
+            or _is_mv_vacuum_breaker(app, element_id)
+        ):
+            candidates.append((element_id, element_name))
+
+    if not candidates:
+        show_message_popup(
+            "Εταιρικές Αναφορές",
+            "Δεν υπάρχουν διακόπτες ΜΤ λαδιού, SF6 ή κενού σε αυτή τη συντήρηση.",
+        )
+        return
+
+    generated = 0
+    failed = []
+    for element_id, element_name in candidates:
+        try:
+            path = generate_mv_company_report(
+                app,
+                maintenance_id,
+                element_id,
+                element_name,
+                allow_existing=True,
+            )
+            if path:
+                generated += 1
+        except Exception as exc:
+            failed.append(f"{element_name}: {exc}")
+
+    message = f"Δημιουργήθηκαν {generated} εταιρικές αναφορές διακοπτών ΜΤ."
+    if failed:
+        message += "\n\nΑποτυχίες:\n" + "\n".join(failed[:10])
+    show_message_popup("Εταιρικές Αναφορές", message)
+
+
+def ensure_mv_company_reports_for_maintenance(
+    app,
+    maintenance_id,
+    *,
+    force_regenerate=False,
+):
+    """Generate OIL/SF6/Vacuum company PDFs before email attachment."""
+    cursor = app.conn.cursor()
+    cursor.execute(
+        """
+        SELECT DISTINCT e.id, e.name, e.gate
+        FROM maintenance_elements me
+        JOIN elements e ON e.id = me.element_id
+        WHERE me.maintenance_id = ?
+        """,
+        (maintenance_id,),
+    )
+    candidates = cursor.fetchall() or []
+    generated = []
+    failed = []
+
+    for row in candidates:
+        element_id = row[0] if isinstance(row, (tuple, list)) else row["id"]
+        element_name = row[1] if isinstance(row, (tuple, list)) else row["name"]
+        gate_value = row[2] if isinstance(row, (tuple, list)) else row["gate"]
+
+        try:
+            if not (
+                _is_mv_oil_breaker(app, element_id)
+                or _is_mv_sf6_breaker(app, element_id)
+                or _is_mv_vacuum_breaker(app, element_id)
+            ):
+                continue
+
+            output_path = _company_report_output_path(
+                app,
+                maintenance_id,
+                element_id,
+                gate_value,
+                element_name,
+            )
+            if _win_existing_path(output_path) and not force_regenerate:
+                continue
+            if force_regenerate:
+                existing_output = _win_existing_path(output_path)
+                if existing_output:
+                    try:
+                        os.remove(existing_output)
+                    except Exception:
+                        pass
+
+            if _is_mv_oil_breaker(app, element_id):
+                from pdf_reports import generate_mv_oil_company_report
+
+                template_path = os.path.join(
+                    os.path.dirname(__file__),
+                    "00_Assitive",
+                    "docs",
+                    "ΔΙΑΚΟΠΤΕΣ 20ΚV ΛΑΔΙΟΥ.docx",
+                )
+                generate_pdf = generate_mv_oil_company_report
+            elif _is_mv_sf6_breaker(app, element_id):
+                from pdf_reports import generate_mv_sf6_company_report
+
+                template_path = os.path.join(
+                    os.path.dirname(__file__),
+                    "00_Assitive",
+                    "docs",
+                    "ΔΙΑΚΟΠΤΕΣ 20ΚV SF6.docx",
+                )
+                generate_pdf = generate_mv_sf6_company_report
+            else:
+                from pdf_reports import generate_mv_vacuum_company_report
+
+                template_path = os.path.join(
+                    os.path.dirname(__file__),
+                    "00_Assitive",
+                    "docs",
+                    "ΔΙΑΚΟΠΤΕΣ 20ΚV KENOY.docx",
+                )
+                generate_pdf = generate_mv_vacuum_company_report
+
+            generated_path = generate_pdf(
+                app.conn,
+                maintenance_id,
+                element_id,
+                output_path,
+                template_path=template_path,
+            )
+
+            from onedrive_hybrid_storage import upsert_maintenance_report_path
+
+            upsert_maintenance_report_path(
+                app.conn,
+                maintenance_id=maintenance_id,
+                element_id=element_id,
+                report_type="pdf_company",
+                report_path=generated_path,
+            )
+            generated.append(generated_path)
+        except Exception as exc:
+            failed.append(f"{element_name}: {exc}")
+
+    if generated:
+        app.conn.commit()
+    return {"generated": generated, "failed": failed}
+
+
 def export_full_db_ui(app, parent_popup=None):
     """Invoke `excel_io.export_full_db` using `app.conn`.
 
@@ -820,15 +1433,19 @@ def open_file(
         if sys.platform == "win32":
             open_target = existing_path
             suffix = os.path.splitext(existing_path)[1].lower()
-            if len(os.path.abspath(existing_path)) >= 220 and suffix in {
-                ".xls",
-                ".xlsx",
-                ".xlsm",
-                ".doc",
-                ".docx",
-                ".ppt",
-                ".pptx",
-            }:
+            if suffix == ".pdf" or (
+                len(os.path.abspath(existing_path)) >= 220
+                and suffix
+                in {
+                    ".xls",
+                    ".xlsx",
+                    ".xlsm",
+                    ".doc",
+                    ".docx",
+                    ".ppt",
+                    ".pptx",
+                }
+            ):
                 temp_copy = _short_temp_open_copy(path, existing_path=existing_path)
                 if temp_copy:
                     open_target = temp_copy

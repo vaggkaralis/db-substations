@@ -1476,6 +1476,12 @@ def show_model_statistics_popup(app_instance, parent_popup=None):
 
         total = sum(value for _label, value in items) or 1
 
+        def _format_percentage(value):
+            percentage = (float(value) / float(total)) * 100.0
+            if abs(percentage - round(percentage)) < 0.0001:
+                return f"{round(percentage)}%"
+            return f"{percentage:.1f}%"
+
         def _draw_chart(*_args):
             import math
 
@@ -1569,22 +1575,25 @@ def show_model_statistics_popup(app_instance, parent_popup=None):
                     )
 
                     share = float(value) / float(total)
-                    prepared_block = _prepare_text_block([(label, 10), (value, 11)])
+                    percentage_text = _format_percentage(value)
+                    prepared_block = _prepare_text_block(
+                        [(label, 10), (f"{value} ({percentage_text})", 11)]
+                    )
                     if prepared_block and share > 0.0:
                         max_label_width = max(
                             max_label_width, prepared_block["width"] + 8.0
                         )
                         mid_angle = start + angle / 2.0
-                        direction = (
-                            1.0 if math.cos(math.radians(mid_angle)) >= 0 else -1.0
-                        )
+                        # Kivy/Ellipse pie slices use a clockwise visual angle
+                        # with 0 degrees at the top of the widget.  Use the
+                        # same coordinate convention for the callout anchors;
+                        # otherwise labels can be assigned to a side opposite
+                        # the actual slice.
+                        visual_angle = math.radians(mid_angle)
                         anchor_radius = radius * 0.95
-                        anchor_x = (
-                            center_x + math.cos(math.radians(mid_angle)) * anchor_radius
-                        )
-                        anchor_y = (
-                            center_y + math.sin(math.radians(mid_angle)) * anchor_radius
-                        )
+                        anchor_x = center_x + math.sin(visual_angle) * anchor_radius
+                        anchor_y = center_y + math.cos(visual_angle) * anchor_radius
+                        direction = 1.0 if anchor_x >= center_x else -1.0
                         label_width = prepared_block["width"] + 8.0
                         label_height = prepared_block["height"] + 6.0
                         label_candidates.append(
@@ -1724,7 +1733,7 @@ def show_model_statistics_popup(app_instance, parent_popup=None):
             legend.add_widget(_color_box(palette[index % len(palette)]))
             legend.add_widget(
                 Label(
-                    text=f"{label}: {value}",
+                    text=f"{label}: {value} ({_format_percentage(value)})",
                     size_hint_x=None,
                     width=240,
                     halign="left",
@@ -3253,9 +3262,32 @@ def _show_models_management_popup(app_instance):
     from kivy.uix.spinner import Spinner
 
     c = app_instance.conn.cursor()
-    c.execute(
-        "SELECT id, element_category, model_name, manufacturer, maintenance_cycle, installation_space, breaker_category, manual_pdf, power_mva, onedrive_manual_link FROM element_models ORDER BY element_category, model_name"
+    subelement_types = list(
+        dict.fromkeys(
+            list(getattr(app_instance, "SUBELEMENT_TYPES", []) or [])
+            + list(getattr(app_instance, "TRANSFORMER_SUBELEMENT_TYPES", []) or [])
+        )
     )
+    if subelement_types:
+        placeholders = ",".join(["?"] * len(subelement_types))
+        c.execute(
+            f"""
+            SELECT id, element_category, model_name, manufacturer, maintenance_cycle,
+                   installation_space, breaker_category, manual_pdf, power_mva,
+                   onedrive_manual_link
+            FROM element_models
+            WHERE element_category NOT IN ({placeholders})
+            ORDER BY element_category, model_name
+            """,
+            subelement_types,
+        )
+    else:
+        c.execute(
+            "SELECT id, element_category, model_name, manufacturer, maintenance_cycle, "
+            "installation_space, breaker_category, manual_pdf, power_mva, "
+            "onedrive_manual_link FROM element_models "
+            "ORDER BY element_category, model_name"
+        )
     models = c.fetchall() or []
     model_ids = [row[0] for row in models]
     usage_counts_by_model = _fetch_active_usage_counts(c, model_ids)
@@ -3271,7 +3303,6 @@ def _show_models_management_popup(app_instance):
     main_layout = BoxLayout(orientation="vertical", padding=10, spacing=10)
 
     action_row = BoxLayout(size_hint_y=None, height=44, spacing=8)
-    subelement_types = list(getattr(app_instance, "TRANSFORMER_SUBELEMENT_TYPES", []))
     element_types = [
         cat
         for cat in getattr(app_instance, "MODEL_CATEGORIES", app_instance.ELEMENT_TYPES)
@@ -3862,16 +3893,6 @@ def _show_models_management_popup(app_instance):
             "elements",
         )
         grid.add_widget(elements_section)
-
-        if models_by_family["subelements"]:
-            subelements_section = render_section(
-                S["MESSAGES"].get("SUBELEMENT_MODELS_SECTION", "Μοντέλα Υποστοιχείων"),
-                models_by_family["subelements"],
-                subelement_types,
-                (subelement_types[0] if subelement_types else None),
-                "subelements",
-            )
-            grid.add_widget(subelements_section)
 
         if not models:
             grid.add_widget(

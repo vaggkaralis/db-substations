@@ -154,6 +154,28 @@ def get_substation_conflict_exceptions(conn, substation_id):
     return {str(row[0]) for row in rows}
 
 
+def get_substation_conflict_exception_details(conn, substation_id):
+    """Return acknowledged conflict exceptions with message metadata."""
+    ensure_substation_conflict_exception_table(conn)
+    rows = conn.execute(
+        """
+        SELECT issue_type, message, created_at
+        FROM substation_conflict_exceptions
+        WHERE substation_id=?
+        ORDER BY datetime(created_at) DESC, id DESC
+        """,
+        (int(substation_id),),
+    ).fetchall()
+    return [
+        {
+            "issue_type": str(row[0] or "").strip(),
+            "message": str(row[1] or "").strip(),
+            "created_at": str(row[2] or "").strip(),
+        }
+        for row in rows
+    ]
+
+
 def detect_substation_conflicts(conn, substation_id):
     """Return unresolved configuration issues for one substation."""
     ensure_substation_conflict_exception_table(conn)
@@ -206,31 +228,37 @@ def detect_substation_conflicts(conn, substation_id):
         serial_value = str(serial_number or "").strip()
         if name_value:
             names.setdefault(name_value.casefold(), []).append(
-                (int(elem_id), name_value)
+                (int(elem_id), name_value, serial_value)
             )
         if serial_value:
             serials.setdefault(serial_value.casefold(), []).append(
-                (int(elem_id), serial_value)
+                (int(elem_id), name_value, serial_value)
             )
 
     for normalized, entries in sorted(names.items()):
         if len(entries) > 1:
-            ids = ", ".join(str(entry[0]) for entry in entries)
+            elements = ", ".join(
+                f"«{name or 'Χωρίς όνομα'}» (ID {elem_id})"
+                for elem_id, name, _serial in entries
+            )
             add_issue(
                 "duplicate_name",
                 "Διπλότυπο όνομα στοιχείου",
                 normalized,
-                f"Το όνομα «{entries[0][1]}» χρησιμοποιείται από τα στοιχεία με ID: {ids}.",
+                f"Το όνομα «{entries[0][1]}» χρησιμοποιείται από τα στοιχεία: {elements}.",
             )
 
     for normalized, entries in sorted(serials.items()):
         if len(entries) > 1:
-            ids = ", ".join(str(entry[0]) for entry in entries)
+            elements = ", ".join(
+                f"{name or 'Χωρίς όνομα'} (ID {elem_id})"
+                for elem_id, name, _serial in entries
+            )
             add_issue(
                 "duplicate_serial",
                 "Διπλότυπος σειριακός αριθμός",
                 normalized,
-                f"Ο σειριακός αριθμός «{entries[0][1]}» χρησιμοποιείται από τα στοιχεία με ID: {ids}.",
+                f"Ο σειριακός αριθμός «{entries[0][2]}» χρησιμοποιείται από τα στοιχεία: {elements}.",
             )
 
     for elem_id, name, _serial, _etype, gate, _hemi, _main, _status, _split in rows:
@@ -243,7 +271,12 @@ def detect_substation_conflicts(conn, substation_id):
             )
 
     hemizygos_available = any(str(row[5] or "").strip() for row in rows)
-    if hemizygos_available:
+    gates_with_hemizygos = {
+        str(gate or "").strip().casefold()
+        for _elem_id, _name, _serial, _elem_type, gate, hemizygos, _main, _status, _split in rows
+        if str(gate or "").strip() and str(hemizygos or "").strip()
+    }
+    if gates_with_hemizygos:
         for (
             elem_id,
             name,
@@ -255,8 +288,10 @@ def detect_substation_conflicts(conn, substation_id):
             _status,
             _split,
         ) in rows:
+            gate_key = str(gate or "").strip().casefold()
             if (
                 str(elem_type or "").strip() == mv_type
+                and gate_key in gates_with_hemizygos
                 and not str(hemizygos or "").strip()
             ):
                 add_issue(

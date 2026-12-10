@@ -23,7 +23,13 @@ Following must be resolved:
 **********************************************
 **************** TODO: ***********************
 **********************************************
-- in the add/edit maintenance menu, in the measurement data, display the corresponding value from the last measrument (last maintenance in time) if available, if not, display nothing 
+- κρασαρισμα στην εισαγωγή απομονώσεων
+
+- substations/elements with most failures - new menu
+
+- must the terminal stay open at startup?
+
+- in the add/edit maintenance menu, in the measurement data, display the corresponding value from the last measurement (last maintenance in time) if available, if not, display nothing
 
 - Καρτέλα "Μεγάλα θέματα υποσταθμού" ανά στοιχείο
 

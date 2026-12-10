@@ -2056,13 +2056,29 @@ class SubstationApp(App):
             )
             self.conn = init_db(selected_db_path)
             self.db_path = os.path.abspath(selected_db_path)
-            self._normalize_legacy_maintenance_types(commit=False)
-            self._refresh_all_stored_maintenance_dates(commit=True)
 
             if not hasattr(self, "_pending_changes"):
                 self._pending_changes = []
             if not hasattr(self, "_sync_attention_needed"):
                 self._sync_attention_needed = False
+
+            # Full database normalization and maintenance-date refresh are
+            # expensive and are already performed by the main application.
+            # Defer them briefly so the requested child window opens first.
+            try:
+
+                def _deferred_launch_db_maintenance(_dt):
+                    try:
+                        self._normalize_legacy_maintenance_types(commit=False)
+                        self._refresh_all_stored_maintenance_dates(commit=True)
+                    except Exception:
+                        APP_LOGGER.exception(
+                            "Deferred launch-screen DB maintenance failed"
+                        )
+
+                Clock.schedule_once(_deferred_launch_db_maintenance, 0.5)
+            except Exception:
+                pass
             return True
         except Exception as exc:
             APP_LOGGER.exception(
@@ -3270,6 +3286,18 @@ class SubstationApp(App):
 
     def _finish_build(self, *_args):
         APP_LOGGER.info("========== FINISH_BUILD STARTING ==========")
+        # Child windows already use the persisted, validated session of the
+        # main process. Skip setup, compatibility and integrity startup passes:
+        # they require no user input and can add a noticeable delay before the
+        # requested window opens.
+        if self._launch_screen_name and get_current_user():
+            APP_LOGGER.info(
+                "Fast launch-screen startup: skipping setup and integrity passes"
+            )
+            self._start_parent_exit_watcher()
+            Clock.schedule_once(self._open_launch_screen_after_login, 0)
+            return
+
         # First decide whether setup/repair is needed. Running integrity checks
         # before this can fail on a fresh install where the DB has not been set yet.
         if self._needs_first_time_setup():
@@ -6379,8 +6407,22 @@ class SubstationApp(App):
         }
         return mapping.get(element_type, element_type)
 
-    def send_maintenance_email_report(self, maintenance_id):
+    def send_maintenance_email_report(self, maintenance_id, _with_loader=True):
         """Compose and open an email report for a maintenance instance."""
+        if _with_loader:
+            loading_message = S["MESSAGES"].get(
+                "EMAIL_DRAFT_CREATING",
+                "Δημιουργία email συντήρησης...",
+            )
+            self._run_with_loading(
+                lambda: self.send_maintenance_email_report(
+                    maintenance_id,
+                    _with_loader=False,
+                ),
+                loading_message,
+            )
+            return
+
         c = self.conn.cursor()
         c.execute(
             """
@@ -6406,6 +6448,12 @@ class SubstationApp(App):
             date_time,
             maint_name,
         )
+        email_display_name = re.sub(
+            r"^\s*ID\s+\d+\s*\|\s*",
+            "",
+            str(display_name or ""),
+            flags=re.IGNORECASE,
+        ).strip() or self._build_maintenance_name(substation_name, date_time)
 
         c.execute(
             """
@@ -6438,7 +6486,7 @@ class SubstationApp(App):
         resp_text = responsible if responsible else "-"
 
         lines = []
-        lines.append(f"Αναφορά Συντήρησης: {display_name}")
+        lines.append(f"Αναφορά Συντήρησης: {email_display_name}")
         lines.append(f"Υποσταθμός: {substation_name}")
         lines.append(
             f"{S['MESSAGES'].get('DATE_LABEL', 'Ημερομηνία')}: {self._format_maintenance_date(date_time) or '-'}"
@@ -6458,7 +6506,7 @@ class SubstationApp(App):
             lines.append("")
 
         body = "\n".join(lines).strip()
-        subject = f"Αναφορά Συντήρησης - {display_name}"
+        subject = f"Αναφορά Συντήρησης - {email_display_name}"
 
         c.execute(
             "SELECT email FROM people WHERE active=1 AND report_receiver=1 AND email IS NOT NULL AND email != ''"
@@ -6474,6 +6522,94 @@ class SubstationApp(App):
                 ),
             )
             return
+
+        from reports import (
+            collect_company_report_attachments,
+            ensure_mv_company_reports_for_maintenance,
+        )
+
+        ensure_mv_company_reports_for_maintenance(
+            self,
+            maintenance_id,
+            force_regenerate=True,
+        )
+
+        attachment_paths = collect_company_report_attachments(
+            self.conn,
+            maintenance_id,
+        )
+
+        if os.name == "nt":
+            try:
+                import pythoncom
+                import win32com.client
+
+                pythoncom.CoInitialize()
+                outlook = win32com.client.Dispatch("Outlook.Application")
+                mail = outlook.CreateItem(0)
+                mail.To = ";".join(recipients)
+                mail.Subject = subject
+                mail.Body = body
+                for attachment_path in attachment_paths:
+                    mail.Attachments.Add(os.path.abspath(attachment_path))
+                mail.Display(False)
+                return
+            except Exception as exc:
+                # Outlook COM can fail with RPC_E_SERVERFAULT (for example,
+                # when Outlook is restarting or unavailable). In that case
+                # create an RFC822 .eml draft with the company PDFs attached.
+                try:
+                    import mimetypes
+                    import tempfile
+                    from email.message import EmailMessage
+                    from email import policy
+
+                    draft = EmailMessage()
+                    draft["To"] = "; ".join(recipients)
+                    draft["Subject"] = subject
+                    draft["X-Unsent"] = "1"
+                    draft.set_content(body, subtype="plain", charset="utf-8")
+
+                    for attachment_path in attachment_paths:
+                        absolute_path = os.path.abspath(attachment_path)
+                        file_name = os.path.basename(absolute_path)
+                        guessed_type, _encoding = mimetypes.guess_type(file_name)
+                        main_type, sub_type = (
+                            guessed_type.split("/", 1)
+                            if guessed_type
+                            else ("application", "octet-stream")
+                        )
+                        with open(absolute_path, "rb") as attachment_file:
+                            draft.add_attachment(
+                                attachment_file.read(),
+                                maintype=main_type,
+                                subtype=sub_type,
+                                filename=file_name,
+                            )
+
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        suffix=".eml",
+                        delete=False,
+                    ) as draft_file:
+                        draft_file.write(draft.as_bytes(policy=policy.default))
+                        draft_path = draft_file.name
+
+                    os.startfile(draft_path)
+                    show_message_popup(
+                        "Email",
+                        "Το Outlook δεν ήταν διαθέσιμο μέσω COM.\n"
+                        "Ανοίχτηκε το draft ως αρχείο .eml "
+                        f"με {len(attachment_paths)} επισυνάψεις.",
+                    )
+                    return
+                except Exception as fallback_exc:
+                    show_message_popup(
+                        S["TITLES"].get("ERROR", "Σφάλμα"),
+                        "Δεν ήταν δυνατή η δημιουργία draft στο Outlook:\n"
+                        f"{exc}\n\nFallback .eml:\n{fallback_exc}",
+                    )
+                    return
 
         import urllib.parse
 
@@ -8791,6 +8927,15 @@ class SubstationApp(App):
         def _run(_dt):
             try:
                 work_fn()
+            except Exception as exc:
+                logging.exception("Loading popup work failed")
+                try:
+                    show_message_popup(
+                        S["TITLES"].get("ERROR", "Σφάλμα"),
+                        f"{S['MESSAGES'].get('OPERATION_FAILED', 'Η διαδικασία απέτυχε.')}\n\n{exc}",
+                    )
+                except Exception:
+                    logging.exception("Could not show loading popup error")
             finally:
                 try:
                     loading_popup.dismiss()
@@ -11782,9 +11927,9 @@ class SubstationApp(App):
                     icon_color=self.theme.get("primary", (0.2, 0.6, 1, 1)),
                 )
                 edit_icon.bind(
-                    on_press=lambda x, sid=sub_id, sname=sub_name, loc=location, adate=adoption_date, div=division, is_th=is_thessaloniki, dist=base_distance_km, p=popup: (
+                    on_press=lambda x, sid=sub_id, sname=sub_name, loc=location, adate=adoption_date, div=division, mono=monogram_pdf, is_th=is_thessaloniki, dist=base_distance_km, p=popup: (
                         self.show_edit_substation_popup(
-                            sid, sname, loc, adate, div, is_th, dist, p
+                            sid, sname, loc, adate, div, mono, is_th, dist, p
                         )
                     )
                 )
@@ -17004,7 +17149,10 @@ class SubstationApp(App):
         )
         if parent_popup is not None:
             popup._dbs_origin_popup = parent_popup
-        self._bind_popup_auto_cleanup(popup, deep=True)
+        # Releasing only the popup's own content on dismiss is enough here.
+        # Deep recursive widget unbinding can invalidate nested layout/touch state
+        # for the substation history popup that is reopened after the editor closes.
+        self._bind_popup_auto_cleanup(popup, deep=False)
 
         content = BoxLayout(orientation="vertical", padding=10, spacing=8)
         scroll = ScrollView(bar_width=10, scroll_type=["bars", "content"])
@@ -17059,6 +17207,13 @@ class SubstationApp(App):
                         inst,
                         "text_size",
                         (max(10, inst.width - 8), None),
+                    )
+                )
+                message.bind(
+                    texture_size=lambda inst, _val, current_row=row: setattr(
+                        current_row,
+                        "height",
+                        max(96, inst.texture_size[1] + 16),
                     )
                 )
                 exception_btn = Button(
@@ -17491,14 +17646,33 @@ class SubstationApp(App):
         summary_lines.extend(["", "[b]Εξαιρέσεις Υποσταθμού:[/b]"])
         try:
             from substation_conflicts import (
+                get_substation_conflict_exception_details,
                 is_substation_no_transformer_exception,
                 get_substation_exception_details,
             )
+
+            has_exceptions = False
+            conflict_exception_details = get_substation_conflict_exception_details(
+                self.conn, substation_id
+            )
+            if conflict_exception_details:
+                has_exceptions = True
+                summary_lines.append(
+                    "  - [b][color=#0099ff]Αναγνωρισμένες Εξαιρέσεις Ευρημάτων:[/color][/b]"
+                )
+                for exception_data in conflict_exception_details:
+                    message = exception_data.get("message", "")
+                    issue_type = exception_data.get("issue_type", "")
+                    created_at = exception_data.get("created_at", "")
+                    summary_lines.append(f"    - {message or issue_type or 'Εξαίρεση'}")
+                    if created_at:
+                        summary_lines.append(f"      Ημερομηνία Ορισμού: {created_at}")
 
             is_exception = is_substation_no_transformer_exception(
                 self.conn, substation_id
             )
             if is_exception:
+                has_exceptions = True
                 try:
                     details = get_substation_exception_details(self.conn, substation_id)
                     if details:
@@ -17516,7 +17690,7 @@ class SubstationApp(App):
                     summary_lines.append(
                         "  - [b][color=#0099ff]Χωρίς Μετασχηματιστή:[/color][/b]"
                     )
-            else:
+            if not has_exceptions:
                 summary_lines.append("  - Δεν έχουν ορίσει εξαιρέσεις.")
         except Exception as exc_err:
             logging.debug(f"Could not load exception details: {exc_err}")
@@ -17688,6 +17862,7 @@ class SubstationApp(App):
         location,
         adoption_date,
         division,
+        monogram_pdf,
         is_thessaloniki,
         base_distance_km,
         parent_popup,
@@ -17729,6 +17904,20 @@ class SubstationApp(App):
         )
         layout.add_widget(Label(text="Τοποθεσία:", size_hint_y=0.08))
         layout.add_widget(location_input)
+
+        monogram_input = TextInput(
+            text=str(monogram_pdf or ""),
+            hint_text=S["MESSAGES"].get("FILE_PATH_LABEL", "Διαδρομή αρχείου"),
+            size_hint_y=0.12,
+            multiline=False,
+        )
+        layout.add_widget(
+            Label(
+                text=f"{S['MESSAGES'].get('SINGLE_LINE', 'Μονογραμμικό')} (PDF):",
+                size_hint_y=0.08,
+            )
+        )
+        layout.add_widget(monogram_input)
 
         distance_input = TextInput(
             text=(
@@ -17826,14 +18015,16 @@ class SubstationApp(App):
             distance_value = (
                 float(distance_text) if str(distance_text).strip() else None
             )
+            monogram_value = (monogram_input.text or "").strip() or None
             if "is_thessaloniki" in sub_cols:
                 c.execute(
-                    "UPDATE substations SET name=?, location=?, adoption_date=?, division=?, is_thessaloniki=?, base_distance_km=? WHERE id=?",
+                    "UPDATE substations SET name=?, location=?, adoption_date=?, division=?, monogram_pdf=?, is_thessaloniki=?, base_distance_km=? WHERE id=?",
                     (
                         new_name,
                         location_input.text,
                         date_input.text,
                         division_spinner.text,
+                        monogram_value,
                         1 if th_checkbox.active else 0,
                         distance_value,
                         substation_id,
@@ -17841,12 +18032,13 @@ class SubstationApp(App):
                 )
             else:
                 c.execute(
-                    "UPDATE substations SET name=?, location=?, adoption_date=?, division=?, base_distance_km=? WHERE id=?",
+                    "UPDATE substations SET name=?, location=?, adoption_date=?, division=?, monogram_pdf=?, base_distance_km=? WHERE id=?",
                     (
                         new_name,
                         location_input.text,
                         date_input.text,
                         division_spinner.text,
+                        monogram_value,
                         distance_value,
                         substation_id,
                     ),
@@ -17861,6 +18053,7 @@ class SubstationApp(App):
                     "location": location_input.text,
                     "adoption_date": date_input.text,
                     "division": division_spinner.text,
+                    "monogram_pdf": monogram_value,
                     "is_thessaloniki": 1 if th_checkbox.active else 0,
                     "base_distance_km": distance_value,
                 },
@@ -18529,6 +18722,7 @@ class SubstationApp(App):
             )
             checklist_container.add_widget(custom_label)
             custom_list = checklist_state.setdefault("custom_items", [])
+            custom_list_render_pending = {"value": False}
             # ensure at least one empty entry exists
             if not custom_list:
                 custom_list.append({"text": "", "checked": False, "comment": ""})
@@ -18562,7 +18756,14 @@ class SubstationApp(App):
                             custom_list.append(
                                 {"text": "", "checked": False, "comment": ""}
                             )
-                            render_checklists()
+                            if not custom_list_render_pending["value"]:
+                                custom_list_render_pending["value"] = True
+
+                                def _defer_checklist_render(_dt=0):
+                                    custom_list_render_pending["value"] = False
+                                    render_checklists()
+
+                                Clock.schedule_once(_defer_checklist_render, 0)
                     except Exception:
                         pass
 
@@ -18644,6 +18845,7 @@ class SubstationApp(App):
             parent_popup: Parent popup to dismiss when opening this one (optional)
         """
         # Dismiss parent popup if provided
+        parent_was_dismissed = bool(parent_popup)
         if parent_popup:
             parent_popup.dismiss()
 
@@ -18854,23 +19056,17 @@ class SubstationApp(App):
             )
             for row in c.fetchall():
                 extra_measurements = {}
-                saved_toggle_state = False
                 if row[32]:
                     try:
                         decoded_data = json.loads(row[32])
-                        extra_measurements, saved_toggle_state = (
-                            self._decode_saved_measurement_payload(decoded_data)
-                        )
+                        extra_measurements = self._decode_saved_measurement_payload(
+                            decoded_data
+                        )[0]
                     except Exception:
                         extra_measurements = {}
-                        saved_toggle_state = False
 
-                has_saved_measurements = bool(
-                    saved_toggle_state or extra_measurements.get("measurements_enabled")
-                ) or any(
-                    self._has_meaningful_measurement_value(value)
-                    for key, value in extra_measurements.items()
-                    if key != "measurements_enabled"
+                has_saved_measurements = self._has_expandable_measurement_value(
+                    extra_measurements
                 )
 
                 existing_elements_data[row[0]] = {
@@ -19304,9 +19500,6 @@ class SubstationApp(App):
         checklist_inline_container = GridLayout(
             cols=1, spacing=6, size_hint_y=None, padding=5
         )
-        checklist_inline_container.bind(
-            minimum_height=checklist_inline_container.setter("height")
-        )
         content_layout.add_widget(checklist_inline_container)
         _register_wizard_widget(1, checklist_inline_container)
 
@@ -19557,6 +19750,7 @@ class SubstationApp(App):
             )
             checklist_inline_container.add_widget(custom_label)
             custom_list = checklist_state.setdefault("custom_items", [])
+            custom_list_render_pending = {"value": False}
             if not custom_list:
                 custom_list.append({"text": "", "checked": False, "comment": ""})
             for idx, entry in enumerate(list(custom_list)):
@@ -19588,7 +19782,17 @@ class SubstationApp(App):
                             custom_list.append(
                                 {"text": "", "checked": False, "comment": ""}
                             )
-                            render_inline_checklist()
+                            if not custom_list_render_pending["value"]:
+                                custom_list_render_pending["value"] = True
+
+                                def _defer_inline_checklist_render(_dt=0):
+                                    custom_list_render_pending["value"] = False
+                                    render_inline_checklist()
+
+                                Clock.schedule_once(
+                                    _defer_inline_checklist_render,
+                                    0,
+                                )
                     except Exception:
                         pass
 
@@ -20977,8 +21181,12 @@ class SubstationApp(App):
                 rebuilt_toggle = rebuilt_widgets.get("measurements_toggle")
                 if rebuilt_toggle is not None:
                     try:
+                        has_saved_measurements = self._has_expandable_measurement_value(
+                            preserved_state.get("measurements") or {}
+                        )
                         rebuilt_toggle.active = bool(
                             preserved_state.get("measurements_enabled", True)
+                            and has_saved_measurements
                         )
                     except Exception:
                         pass
@@ -20996,6 +21204,8 @@ class SubstationApp(App):
                 and bool(responsible_spinner.text.strip())
                 and _get_selected_element_count() > 0
             )
+
+        dynamic_layout_pending = {"value": False}
 
         def _sync_dynamic_step_layout(*_args):
             active_index = current_wizard_step["index"]
@@ -21034,19 +21244,24 @@ class SubstationApp(App):
                         oil_planning_section.height = 0
             except Exception:
                 pass
-            for widget in (
-                checklist_inline_container,
-                crew_section,
-                elements_container,
-                oil_planning_rows,
-                oil_planning_section,
-                content_layout,
-                scroll_view,
-            ):
-                try:
-                    widget.do_layout()
-                except Exception:
-                    pass
+
+            # Multiple text/checkbox bindings can call this for one visual update.
+            # Coalesce expensive layout work to one frame so pointer drag and touch
+            # scrolling remain responsive in large substations.
+            if dynamic_layout_pending["value"]:
+                return
+            dynamic_layout_pending["value"] = True
+
+            def _apply_dynamic_layout(_dt=0):
+                dynamic_layout_pending["value"] = False
+                # Kivy layouts propagate size/minimum-height changes automatically.
+                # Calling do_layout() on the complete maintenance form for every
+                # checkbox/text change repeatedly traverses all substation elements.
+
+            try:
+                Clock.schedule_once(_apply_dynamic_layout, 0)
+            except Exception:
+                _apply_dynamic_layout()
 
         def _update_save_button_state(*_args):
             save_btn = save_button_ref.get("widget")
@@ -23472,17 +23687,11 @@ class SubstationApp(App):
                     comments_widget.text = data.get("element_comments", "")
                     measurement_toggle = widgets.get("measurements_toggle")
                     if measurement_toggle is not None:
-                        has_payload = bool(
-                            data.get("measurements_enabled")
-                            or self._has_meaningful_measurement_value(
-                                data.get("extra_measurements")
-                            )
-                            or any(
-                                self._has_meaningful_measurement_value(value)
-                                for key, value in data.items()
-                                if key
-                                not in ("element_comments", "measurements_enabled")
-                            )
+                        has_payload = self._has_expandable_measurement_value(
+                            data.get("extra_measurements")
+                        ) or any(
+                            self._has_expandable_measurement_value(value, key)
+                            for key, value in data.items()
                         )
                         measurement_toggle.active = has_payload
                     measurements = widgets.get("measurements") or {}
@@ -23669,48 +23878,15 @@ class SubstationApp(App):
 
                         measurement_toggle = widgets.get("measurements_toggle")
                         if measurement_toggle:
-                            has_existing_measurements = any(
-                                self._has_meaningful_measurement_value(data.get(key))
-                                for key in (
-                                    "ins_closed_fa",
-                                    "ins_closed_fb",
-                                    "ins_closed_fc",
-                                    "ins_open_fa",
-                                    "ins_open_fb",
-                                    "ins_open_fc",
-                                    "cont_fa",
-                                    "cont_fb",
-                                    "cont_fc",
-                                    "ops_count",
-                                    "sf6_leakage_kg",
-                                )
-                            )
                             has_existing_measurements = (
-                                has_existing_measurements
-                                or any(
-                                    self._has_meaningful_measurement_value(v)
-                                    for v in (data.get("sf6") or {}).values()
-                                )
-                            )
-                            vidar_dict = data.get("vidar") or {}
-                            has_existing_measurements = (
-                                has_existing_measurements
-                                or any(
-                                    self._has_meaningful_measurement_value(v)
-                                    for v in vidar_dict.values()
-                                )
-                            )
-                            has_existing_measurements = (
-                                has_existing_measurements
-                                or self._has_meaningful_measurement_value(
+                                self._has_expandable_measurement_value(
                                     extra_measurements
                                 )
-                            )
-                            saved_toggle_state = data.get("measurements_enabled")
-                            if saved_toggle_state is not None:
-                                has_existing_measurements = bool(
-                                    has_existing_measurements or saved_toggle_state
+                                or any(
+                                    self._has_expandable_measurement_value(value, key)
+                                    for key, value in data.items()
                                 )
+                            )
                             # Explicitly set the toggle state so it is deselected
                             # when there are no saved measurement values.
                             measurement_toggle.active = bool(has_existing_measurements)
@@ -24809,16 +24985,21 @@ class SubstationApp(App):
                 maintenance_id=int(maintenance_id or 0),
                 mode="edit" if maintenance_record else "create",
             )
-            should_close_child_window = not callable(after_cancel_callback)
-            self._dismiss_popup_and_maybe_close_child_window(
-                popup,
-                close_child_window=should_close_child_window,
-            )
+            try:
+                popup.dismiss()
+            except Exception:
+                pass
             if callable(after_cancel_callback):
                 try:
-                    after_cancel_callback()
+                    Clock.schedule_once(
+                        lambda _dt: after_cancel_callback(),
+                        0.05,
+                    )
                 except Exception:
-                    logging.exception("Failed to run maintenance cancel callback")
+                    try:
+                        after_cancel_callback()
+                    except Exception:
+                        logging.exception("Failed to run maintenance cancel callback")
 
         cancel_btn.bind(on_press=_cancel_maintenance_editor)
         buttons_layout.add_widget(cancel_btn)
@@ -24852,7 +25033,10 @@ class SubstationApp(App):
             pass
         refresh_wizard_view()
         _update_save_button_state()
-        popup.open()
+        if parent_was_dismissed:
+            Clock.schedule_once(lambda _dt: popup.open(), 0)
+        else:
+            popup.open()
 
         if auto_prompt_substation_selection and not force_new_email_context:
             initial_substation_id = substation_map.get(initial_substation)
@@ -26223,17 +26407,39 @@ class SubstationApp(App):
         if measurement_toggle is None or not isinstance(measurements, dict):
             return
 
-        def _activate_if_value_present(_widget=None, *_args):
+        def _activate_if_value_present(_widget=None, *_args, field_name=None):
+            widget_value = None
+            if _widget is not None:
+                if hasattr(_widget, "active"):
+                    widget_value = getattr(_widget, "active", None)
+                elif hasattr(_widget, "text"):
+                    widget_value = getattr(_widget, "text", None)
+            if not self._has_expandable_measurement_value(widget_value, field_name):
+                return
             try:
                 if getattr(measurement_toggle, "active", False) is not True:
                     measurement_toggle.active = True
             except Exception:
                 pass
 
-        def _walk(value):
+        def _should_ignore_autostart_field(field_name):
+            if not isinstance(field_name, str):
+                return False
+            normalized = field_name.strip().lower()
+            return normalized in {
+                "measurements_enabled",
+                "element_comments",
+                "comments",
+                "ops_count",
+                "operations_count",
+            } or normalized.endswith("_unit")
+
+        def _walk(value, field_name=None):
+            if _should_ignore_autostart_field(field_name):
+                return
             if isinstance(value, dict):
-                for child in value.values():
-                    _walk(child)
+                for child_key, child in value.items():
+                    _walk(child, child_key)
                 return
             if isinstance(value, (list, tuple)):
                 for child in value:
@@ -26241,8 +26447,24 @@ class SubstationApp(App):
                 return
             try:
                 if hasattr(value, "bind"):
-                    value.bind(text=_activate_if_value_present)
-                    value.bind(active=_activate_if_value_present)
+                    value.bind(
+                        text=lambda widget, *_callback_args, fn=field_name: (
+                            _activate_if_value_present(
+                                widget,
+                                *_callback_args,
+                                field_name=fn,
+                            )
+                        )
+                    )
+                    value.bind(
+                        active=lambda widget, *_callback_args, fn=field_name: (
+                            _activate_if_value_present(
+                                widget,
+                                *_callback_args,
+                                field_name=fn,
+                            )
+                        )
+                    )
             except Exception:
                 pass
 
@@ -26634,6 +26856,61 @@ class SubstationApp(App):
         if isinstance(value, bool):
             return value
         return str(value).strip() != ""
+
+    def _has_expandable_measurement_value(self, value, field_name=None):
+        placeholder_tokens = {
+            "N/A",
+            "NA",
+            "N.A.",
+            "-",
+            "--",
+            "—",
+            "Χ/Α",
+            "Δ/Υ",
+        }
+        normalized_placeholder_tokens = {token.upper() for token in placeholder_tokens}
+
+        if isinstance(field_name, str):
+            normalized = field_name.strip().lower()
+            if normalized in {
+                "measurements_enabled",
+                "element_comments",
+                "comments",
+                "ops_count",
+                "operations_count",
+            } or normalized.endswith("_unit"):
+                return False
+
+        if value is None:
+            return False
+
+        if hasattr(value, "active"):
+            return bool(getattr(value, "active", False))
+
+        if hasattr(value, "text"):
+            text = getattr(value, "text", None)
+            if text is None:
+                return False
+            normalized_text = str(text).strip()
+            return (
+                bool(normalized_text)
+                and normalized_text.upper() not in normalized_placeholder_tokens
+            )
+
+        if isinstance(value, dict):
+            return any(
+                self._has_expandable_measurement_value(item, key)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(self._has_expandable_measurement_value(item) for item in value)
+        if isinstance(value, bool):
+            return value
+        normalized_value = str(value).strip()
+        return (
+            bool(normalized_value)
+            and normalized_value.upper() not in normalized_placeholder_tokens
+        )
 
     def _normalize_sf6_leakage_fields(self, leakage_value, methodology_value):
         methodology_text = (methodology_value or "").strip() or None
@@ -28297,9 +28574,11 @@ class SubstationApp(App):
             c.execute(
                 f"""
                 SELECT me.maintenance_id, e.id, e.element_type, e.name, e.serial_number,
-                       me.element_comments, e.breaker_category, e.manufacturer
+                       me.element_comments, e.breaker_category, e.manufacturer,
+                       COALESCE(em.model_name, e.model, '-')
                 FROM maintenance_elements me
                 JOIN elements e ON me.element_id = e.id
+                LEFT JOIN element_models em ON em.id = e.element_model_id
                 WHERE me.maintenance_id IN ({placeholders})
                 ORDER BY me.maintenance_id, e.name
                 """,
@@ -28314,6 +28593,7 @@ class SubstationApp(App):
                 elem_comments,
                 breaker_category,
                 manufacturer,
+                element_model_name,
             ) in c.fetchall():
                 if elem_id not in elements_added_per_maint[m_id]:
                     elements_by_maint.setdefault(m_id, []).append(
@@ -28325,6 +28605,7 @@ class SubstationApp(App):
                             elem_comments,
                             breaker_category,
                             manufacturer,
+                            element_model_name,
                         )
                     )
                     elements_added_per_maint[m_id].add(elem_id)
@@ -29437,7 +29718,7 @@ class SubstationApp(App):
                             text=S["MESSAGES"].get(
                                 "VIEW_FULL_MAINTENANCE", "Πλήρης αναφορά"
                             ),
-                            size_hint_x=0.5,
+                            size_hint_x=0.25,
                             **font_kwargs,
                         )
                         full_btn.bind(
@@ -29451,7 +29732,7 @@ class SubstationApp(App):
                             text=S["MESSAGES"].get(
                                 "EXPORT_MAINTENANCE_PDF", "Εξαγωγή PDF"
                             ),
-                            size_hint_x=0.5,
+                            size_hint_x=0.25,
                             **font_kwargs,
                         )
                         export_element_pdf_btn.bind(
@@ -29460,6 +29741,30 @@ class SubstationApp(App):
                             )
                         )
                         element_pdf_row.add_widget(export_element_pdf_btn)
+
+                        company_pdf_btn = Button(
+                            text="Εταιρικό PDF",
+                            size_hint_x=0.25,
+                            **font_kwargs,
+                        )
+                        company_pdf_btn.bind(
+                            on_press=lambda x, mid=maint_id, eid=selected_element_id, ename=selected_elem_name_for_pdf: (
+                                self.generate_mv_company_report(mid, eid, ename)
+                            )
+                        )
+                        element_pdf_row.add_widget(company_pdf_btn)
+
+                        bulk_company_btn = Button(
+                            text="Εταιρικές: Όλες",
+                            size_hint_x=0.25,
+                            **font_kwargs,
+                        )
+                        bulk_company_btn.bind(
+                            on_press=lambda x, mid=maint_id: (
+                                self.generate_mv_company_reports_for_maintenance(mid)
+                            )
+                        )
+                        element_pdf_row.add_widget(bulk_company_btn)
                         card.add_widget(element_pdf_row)
 
                 # Elements list
@@ -29482,13 +29787,12 @@ class SubstationApp(App):
                     elem_comments,
                     breaker_category,
                     manufacturer,
+                    element_model_name,
                 ) in elements:
                     elem_row = BoxLayout(size_hint_y=None, height=40, spacing=5)
                     elem_row.bind(minimum_height=elem_row.setter("height"))
 
-                    elem_text = (
-                        f"  • {elem_type}: {elem_name} (S/N: {serial_num or '-'})"
-                    )
+                    elem_text = f"  • {elem_type}: {elem_name} (ID: {elem_id}, S/N: {serial_num or '-'}, Model: {element_model_name or '-'})"
 
                     elem_label = Label(
                         text=elem_text, size_hint_x=0.6, size_hint_y=None
@@ -29547,7 +29851,7 @@ class SubstationApp(App):
                     ):
                         pdf_btn = Button(
                             text=S["MESSAGES"].get("PDF_BUTTON", "PDF"),
-                            size_hint_x=0.5,
+                            size_hint_x=0.25,
                             size_hint_y=None,
                             height=35,
                             **font_kwargs,
@@ -29562,6 +29866,36 @@ class SubstationApp(App):
                             on_press=make_pdf_handler(maint_id, elem_id, elem_name)
                         )
                         buttons_container.add_widget(pdf_btn)
+
+                        category_lower = str(breaker_category or "").strip().casefold()
+                        is_mv_oil = "μτ" in str(
+                            elem_type or ""
+                        ).casefold() and category_lower in {
+                            "oil",
+                            "ελαίου",
+                            "πτωχού ελαίου",
+                        }
+                        is_mv_sf6 = (
+                            "μτ" in str(elem_type or "").casefold()
+                            and "sf6" in category_lower
+                        )
+                        is_mv_vacuum = "μτ" in str(
+                            elem_type or ""
+                        ).casefold() and category_lower in {"vacuum", "κενού", "κενου"}
+                        if is_mv_oil or is_mv_sf6 or is_mv_vacuum:
+                            company_pdf_btn = Button(
+                                text="Εταιρικό PDF",
+                                size_hint_x=0.25,
+                                size_hint_y=None,
+                                height=35,
+                                **font_kwargs,
+                            )
+                            company_pdf_btn.bind(
+                                on_press=lambda x, m_id=maint_id, e_id=elem_id, e_name=elem_name: (
+                                    self.generate_mv_company_report(m_id, e_id, e_name)
+                                )
+                            )
+                            buttons_container.add_widget(company_pdf_btn)
                     else:
                         buttons_container.add_widget(Label(text="", size_hint_x=0.5))
 
@@ -30142,7 +30476,7 @@ class SubstationApp(App):
         c.execute(
             """
             SELECT e.id, e.element_type, e.name, e.serial_number, me.element_comments,
-                   e.breaker_category, e.operating_status,
+                   e.breaker_category, e.operating_status, COALESCE(em.model_name, e.model, '-'),
                    me.insulation_closed_fa_ground, me.insulation_closed_fa_unit,
                    me.insulation_closed_fb_ground, me.insulation_closed_fb_unit,
                    me.insulation_closed_fc_ground, me.insulation_closed_fc_unit,
@@ -30159,6 +30493,7 @@ class SubstationApp(App):
                    me.data_json
             FROM maintenance_elements me
             JOIN elements e ON e.id = me.element_id
+            LEFT JOIN element_models em ON em.id = e.element_model_id
             WHERE me.maintenance_id = ?
             ORDER BY e.name
         """,
@@ -30181,6 +30516,7 @@ class SubstationApp(App):
                 elem_comments,
                 breaker_category,
                 operating_status,
+                element_model_name,
                 ins_closed_fa,
                 ins_closed_fa_unit,
                 ins_closed_fb,
@@ -30219,7 +30555,10 @@ class SubstationApp(App):
                 display_name = format_maintenance_element_name(
                     elem_name, operating_status
                 )
-                elem_text = f"• {elem_type}: {display_name} (S/N: {serial_num or '-'})"
+                elem_text = (
+                    f"• {elem_type}: {display_name} "
+                    f"(ID: {elem_id}, S/N: {serial_num or '-'}, Model: {element_model_name or '-'})"
+                )
                 if elem_comments:
                     elem_text += "\n  " + S["MESSAGES"].get(
                         "COMMENTS_LABEL", "Σχόλια: {text}"
@@ -30305,7 +30644,7 @@ class SubstationApp(App):
                 ):
                     pdf_btn = Button(
                         text=S["MESSAGES"].get("PDF_BUTTON", "PDF"),
-                        size_hint_x=0.64,
+                        size_hint_x=0.32,
                         size_hint_y=None,
                         height=34,
                         **font_kwargs,
@@ -30316,6 +30655,36 @@ class SubstationApp(App):
                         )
                     )
                     btns.add_widget(pdf_btn)
+
+                    category_lower = str(breaker_category or "").strip().casefold()
+                    is_mv_oil = "μτ" in str(
+                        elem_type or ""
+                    ).casefold() and category_lower in {
+                        "oil",
+                        "ελαίου",
+                        "πτωχού ελαίου",
+                    }
+                    is_mv_sf6 = (
+                        "μτ" in str(elem_type or "").casefold()
+                        and "sf6" in category_lower
+                    )
+                    is_mv_vacuum = "μτ" in str(
+                        elem_type or ""
+                    ).casefold() and category_lower in {"vacuum", "κενού", "κενου"}
+                    if is_mv_oil or is_mv_sf6 or is_mv_vacuum:
+                        company_pdf_btn = Button(
+                            text="Εταιρικό PDF",
+                            size_hint_x=0.32,
+                            size_hint_y=None,
+                            height=34,
+                            **font_kwargs,
+                        )
+                        company_pdf_btn.bind(
+                            on_press=lambda x, m_id=maint_id, e_id=elem_id, e_name=elem_name: (
+                                self.generate_mv_company_report(m_id, e_id, e_name)
+                            )
+                        )
+                        btns.add_widget(company_pdf_btn)
                 else:
                     btns.add_widget(Label(text="", size_hint_x=0.64))
 
@@ -33302,6 +33671,42 @@ class SubstationApp(App):
         from reports import generate_pdf_report as _f
 
         return _f(self, maintenance_id, element_id, element_name)
+
+    def generate_mv_oil_company_report(
+        self,
+        maintenance_id,
+        element_id,
+        element_name,
+    ):
+        from reports import generate_mv_oil_company_report as _f
+
+        return _f(self, maintenance_id, element_id, element_name)
+
+    def generate_mv_oil_company_reports_for_maintenance(
+        self,
+        maintenance_id,
+    ):
+        from reports import generate_mv_oil_company_reports_for_maintenance as _f
+
+        return _f(self, maintenance_id)
+
+    def generate_mv_company_report(
+        self,
+        maintenance_id,
+        element_id,
+        element_name,
+    ):
+        from reports import generate_mv_company_report as _f
+
+        return _f(self, maintenance_id, element_id, element_name)
+
+    def generate_mv_company_reports_for_maintenance(
+        self,
+        maintenance_id,
+    ):
+        from reports import generate_mv_company_reports_for_maintenance as _f
+
+        return _f(self, maintenance_id)
 
     def confirm_delete_maintenance(self, maintenance_id, parent_popup):
         """Confirm before deleting a maintenance record."""
