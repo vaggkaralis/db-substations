@@ -140,3 +140,14 @@ def test_create_maintenance_from_email_forwards_attachment_paths_to_folder_creat
     assert success is True
     assert maintenance_id
     assert captured["attachment_paths"] == attachment_paths
+    assert (
+        conn.execute(
+            """
+        SELECT work_date
+        FROM maintenance_elements
+        WHERE maintenance_id=? AND element_id=?
+        """,
+            (maintenance_id, 10),
+        ).fetchone()[0]
+        == "2026-04-27"
+    )

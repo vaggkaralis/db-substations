@@ -1413,8 +1413,17 @@ def create_maintenance_from_email(
         for elem_id in element_ids:
             try:
                 c.execute(
-                    "INSERT INTO maintenance_elements (maintenance_id, element_id, element_comments) VALUES (?, ?, ?)",
-                    (maintenance_id, elem_id, ""),
+                    """
+                    INSERT INTO maintenance_elements
+                        (maintenance_id, element_id, element_comments, work_date)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        maintenance_id,
+                        elem_id,
+                        "",
+                        str(date_time_value or "")[:10],
+                    ),
                 )
             except Exception:
                 pass

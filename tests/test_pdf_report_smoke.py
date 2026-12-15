@@ -219,3 +219,8 @@ def test_collect_company_report_attachments(tmp_path):
     assert len(attachments) == 2
     assert str(first_pdf) in attachments
     assert str(second_pdf) in attachments
+
+    first_day_attachments = collect_company_report_attachments(
+        conn, 10, element_ids=[2]
+    )
+    assert first_day_attachments == [str(second_pdf)]

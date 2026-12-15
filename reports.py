@@ -931,19 +931,23 @@ def _company_report_output_path(
     return os.path.join(output_dir, file_name)
 
 
-def collect_company_report_attachments(conn, maintenance_id):
+def collect_company_report_attachments(conn, maintenance_id, element_ids=None):
     """Collect all existing company-format PDF reports for a maintenance."""
     cursor = conn.cursor()
-    cursor.execute(
-        """
+    query = """
         SELECT mrp.report_path
         FROM maintenance_report_paths mrp
         WHERE mrp.maintenance_id = ?
           AND mrp.report_type = 'pdf_company'
-        ORDER BY mrp.element_id
-        """,
-        (maintenance_id,),
-    )
+    """
+    parameters = [maintenance_id]
+    normalized_element_ids = list(dict.fromkeys(element_ids or []))
+    if normalized_element_ids:
+        placeholders = ",".join("?" for _ in normalized_element_ids)
+        query += f" AND mrp.element_id IN ({placeholders})"
+        parameters.extend(normalized_element_ids)
+    query += " ORDER BY mrp.element_id"
+    cursor.execute(query, parameters)
     attachment_paths = []
     seen = set()
     for row in cursor.fetchall() or []:
@@ -1287,18 +1291,23 @@ def ensure_mv_company_reports_for_maintenance(
     maintenance_id,
     *,
     force_regenerate=False,
+    element_ids=None,
 ):
     """Generate OIL/SF6/Vacuum company PDFs before email attachment."""
     cursor = app.conn.cursor()
-    cursor.execute(
-        """
+    query = """
         SELECT DISTINCT e.id, e.name, e.gate
         FROM maintenance_elements me
         JOIN elements e ON e.id = me.element_id
         WHERE me.maintenance_id = ?
-        """,
-        (maintenance_id,),
-    )
+    """
+    parameters = [maintenance_id]
+    normalized_element_ids = list(dict.fromkeys(element_ids or []))
+    if normalized_element_ids:
+        placeholders = ",".join("?" for _ in normalized_element_ids)
+        query += f" AND me.element_id IN ({placeholders})"
+        parameters.extend(normalized_element_ids)
+    cursor.execute(query, parameters)
     candidates = cursor.fetchall() or []
     generated = []
     failed = []

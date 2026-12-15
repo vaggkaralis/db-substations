@@ -805,6 +805,9 @@ def _apply_change_log_to_db(
                 for elem in elements:
                     elem_id = elem.get("element_id") or elem.get("id")
                     elem_comments = elem.get("element_comments") or elem.get("comments")
+                    elem_work_date = str(elem.get("work_date") or "").strip()[:10]
+                    if not elem_work_date and data.get("date_time"):
+                        elem_work_date = str(data["date_time"]).strip()[:10]
                     if not elem_id:
                         continue
                     # Skip duplicate element ids in the same payload line.
@@ -817,9 +820,10 @@ def _apply_change_log_to_db(
                             INSERT INTO maintenance_elements (
                                 maintenance_id,
                                 element_id,
-                                element_comments
+                                element_comments,
+                                work_date
                             )
-                            SELECT ?, ?, ?
+                            SELECT ?, ?, ?, ?
                             WHERE NOT EXISTS (
                                 SELECT 1
                                 FROM maintenance_elements
@@ -830,6 +834,7 @@ def _apply_change_log_to_db(
                                 maintenance_id,
                                 elem_id,
                                 elem_comments,
+                                elem_work_date,
                                 maintenance_id,
                                 elem_id,
                             ),

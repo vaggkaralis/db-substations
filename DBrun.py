@@ -6407,8 +6407,111 @@ class SubstationApp(App):
         }
         return mapping.get(element_type, element_type)
 
-    def send_maintenance_email_report(self, maintenance_id, _with_loader=True):
+    def send_maintenance_email_report(
+        self, maintenance_id, report_date=None, _with_loader=True
+    ):
         """Compose and open an email report for a maintenance instance."""
+        c = self.conn.cursor()
+        c.execute(
+            """
+            SELECT DISTINCT substr(
+                       COALESCE(NULLIF(trim(me.work_date), ''), m.date_time),
+                       1,
+                       10
+                   ) AS work_date
+            FROM maintenance_elements me
+            JOIN maintenance m ON m.id = me.maintenance_id
+            WHERE me.maintenance_id = ?
+            ORDER BY work_date DESC
+            """,
+            (maintenance_id,),
+        )
+        available_dates = [
+            str(row[0]).strip()
+            for row in (c.fetchall() or [])
+            if row and str(row[0]).strip()
+        ]
+        if not available_dates:
+            show_message_popup(
+                S["TITLES"]["INFO"],
+                S["MESSAGES"].get(
+                    "NO_RECORD_ELEMENTS",
+                    "Δεν υπάρχουν στοιχεία για αυτή τη συντήρηση.",
+                ),
+            )
+            return
+
+        from maintenance_email import automatic_report_date
+
+        if report_date is None:
+            report_date = automatic_report_date(
+                available_dates,
+                today=datetime.now().strftime("%Y-%m-%d"),
+            )
+
+        if report_date is None:
+            popup = Popup(
+                title="Επιλογή ημέρας αναφοράς",
+                size_hint=(0.55, 0.34),
+            )
+            layout = BoxLayout(orientation="vertical", padding=12, spacing=10)
+            layout.add_widget(
+                Label(
+                    text="Επιλέξτε την ημέρα συντήρησης για την οποία θα δημιουργηθεί το email:",
+                    size_hint_y=None,
+                    height=58,
+                )
+            )
+            date_labels = {}
+            for date_value in available_dates:
+                try:
+                    label = datetime.strptime(date_value, "%Y-%m-%d").strftime(
+                        "%d/%m/%Y"
+                    )
+                except Exception:
+                    label = date_value
+                date_labels[label] = date_value
+            date_labels["Όλες οι ημέρες"] = "all"
+            date_spinner = Spinner(
+                text=next(iter(date_labels)),
+                values=list(date_labels),
+                size_hint_y=None,
+                height=42,
+            )
+            layout.add_widget(date_spinner)
+            buttons = BoxLayout(size_hint_y=None, height=44, spacing=8)
+            cancel_button = Button(
+                text=S["BUTTONS"].get("CANCEL", "Ακύρωση"),
+                on_press=lambda _instance: popup.dismiss(),
+            )
+
+            def _create_for_date(_instance):
+                selected_date = date_labels.get(date_spinner.text)
+                popup.dismiss()
+                if selected_date:
+                    self.send_maintenance_email_report(
+                        maintenance_id,
+                        report_date=selected_date,
+                    )
+
+            create_button = Button(
+                text=S["BUTTONS"].get("CONTINUE", "Δημιουργία"),
+                on_press=_create_for_date,
+            )
+            buttons.add_widget(cancel_button)
+            buttons.add_widget(create_button)
+            layout.add_widget(buttons)
+            popup.content = layout
+            popup.open()
+            return
+
+        if report_date not in available_dates and report_date != "all":
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                "Η επιλεγμένη ημέρα δεν ανήκει στη συγκεκριμένη συντήρηση.",
+            )
+            return
+
         if _with_loader:
             loading_message = S["MESSAGES"].get(
                 "EMAIL_DRAFT_CREATING",
@@ -6417,16 +6520,16 @@ class SubstationApp(App):
             self._run_with_loading(
                 lambda: self.send_maintenance_email_report(
                     maintenance_id,
+                    report_date=report_date,
                     _with_loader=False,
                 ),
                 loading_message,
             )
             return
 
-        c = self.conn.cursor()
         c.execute(
             """
-            SELECT m.name, m.date_time, s.name
+            SELECT m.name, m.date_time, m.overall_comments, s.name
             FROM maintenance m
             JOIN substations s ON m.substation_id = s.id
             WHERE m.id = ?
@@ -6441,11 +6544,14 @@ class SubstationApp(App):
             )
             return
 
-        maint_name, date_time, substation_name = maint_row
+        maint_name, date_time, overall_comments, substation_name = maint_row
+        selected_date_time = (
+            f"{report_date} 00:00" if report_date != "all" else date_time
+        )
         display_name = self._format_maintenance_display_name(
             maintenance_id,
             substation_name,
-            date_time,
+            selected_date_time,
             maint_name,
         )
         email_display_name = re.sub(
@@ -6454,17 +6560,29 @@ class SubstationApp(App):
             str(display_name or ""),
             flags=re.IGNORECASE,
         ).strip() or self._build_maintenance_name(substation_name, date_time)
+        for stored_date in (date_time, report_date):
+            formatted_stored_date = self._format_maintenance_date(stored_date)
+            if formatted_stored_date:
+                email_display_name = re.sub(
+                    rf"\s*(?:-|–|—|\|)?\s*{re.escape(formatted_stored_date)}\s*$",
+                    "",
+                    email_display_name,
+                ).strip(" -–—|")
 
-        c.execute(
-            """
-            SELECT e.element_type, e.name
+        element_query = """
+            SELECT e.id, e.element_type, e.name, me.element_comments
             FROM maintenance_elements me
             JOIN elements e ON me.element_id = e.id
             WHERE me.maintenance_id = ?
-            ORDER BY e.element_type, e.name
-        """,
-            (maintenance_id,),
-        )
+        """
+        element_parameters = [maintenance_id]
+        if report_date != "all":
+            element_query += """
+              AND substr(COALESCE(NULLIF(trim(me.work_date), ''), ?), 1, 10) = ?
+            """
+            element_parameters.extend((date_time, report_date))
+        element_query += " ORDER BY e.element_type, e.name"
+        c.execute(element_query, element_parameters)
         elements = c.fetchall()
 
         if not elements:
@@ -6478,24 +6596,46 @@ class SubstationApp(App):
 
         # Group by element type
         grouped = {}
-        for elem_type, elem_name in elements:
+        selected_element_ids = []
+        element_comments = []
+        for element_id, elem_type, elem_name, comment in elements:
+            selected_element_ids.append(element_id)
             grouped.setdefault(elem_type, []).append(elem_name)
+            normalized_comment = str(comment or "").strip()
+            if normalized_comment:
+                element_comments.append((elem_name, normalized_comment))
 
         responsible, crew = self._get_maintenance_people(maintenance_id)
         crew_text = ", ".join(crew) if crew else "-"
         resp_text = responsible if responsible else "-"
 
         lines = []
-        lines.append(f"Αναφορά Συντήρησης: {email_display_name}")
-        lines.append(f"Υποσταθμός: {substation_name}")
-        lines.append(
-            f"{S['MESSAGES'].get('DATE_LABEL', 'Ημερομηνία')}: {self._format_maintenance_date(date_time) or '-'}"
+        if report_date == "all":
+            from maintenance_email import format_maintenance_date_range
+
+            date_text = format_maintenance_date_range(available_dates)
+        else:
+            date_text = self._format_maintenance_date(report_date) or "-"
+        selected_date_label = (
+            date_text
+            if report_date == "all"
+            else self._format_maintenance_date(report_date) or report_date
         )
+        lines.append(
+            f"Αναφορά Συντήρησης: {email_display_name} - {selected_date_label}"
+        )
+        lines.append(f"Υποσταθμός: {substation_name}")
+        lines.append(f"{S['MESSAGES'].get('DATE_LABEL', 'Ημερομηνία')}: {date_text}")
         lines.append(
             S["MESSAGES"]
             .get("PEOPLE_SUMMARY", "Υπεύθυνος: {resp} | Ομάδα: {crew}")
             .format(resp=resp_text, crew=crew_text)
         )
+        normalized_overall_comments = str(overall_comments or "").strip()
+        if normalized_overall_comments:
+            lines.append(f"Σχόλια: {normalized_overall_comments}")
+        for elem_name, comment in element_comments:
+            lines.append(f"{elem_name}: {comment}")
         lines.append("")
 
         for elem_type, names in grouped.items():
@@ -6506,12 +6646,14 @@ class SubstationApp(App):
             lines.append("")
 
         body = "\n".join(lines).strip()
-        subject = f"Αναφορά Συντήρησης - {email_display_name}"
+        subject = f"Αναφορά Συντήρησης - {email_display_name} - {selected_date_label}"
 
         c.execute(
             "SELECT email FROM people WHERE active=1 AND report_receiver=1 AND email IS NOT NULL AND email != ''"
         )
-        recipients = [row[0] for row in c.fetchall()]
+        from maintenance_email import normalize_email_recipients
+
+        recipients = normalize_email_recipients(row[0] for row in c.fetchall())
 
         if not recipients:
             show_message_popup(
@@ -6527,96 +6669,49 @@ class SubstationApp(App):
             collect_company_report_attachments,
             ensure_mv_company_reports_for_maintenance,
         )
+        from maintenance_email import (
+            collect_maintenance_photo_attachments,
+            create_eml_draft,
+            open_email_draft,
+        )
 
         ensure_mv_company_reports_for_maintenance(
             self,
             maintenance_id,
             force_regenerate=True,
+            element_ids=selected_element_ids,
         )
 
-        attachment_paths = collect_company_report_attachments(
+        report_attachment_paths = collect_company_report_attachments(
             self.conn,
             maintenance_id,
+            element_ids=selected_element_ids,
+        )
+        photo_attachment_paths = collect_maintenance_photo_attachments(
+            self.conn, maintenance_id
+        )
+        attachment_paths = list(
+            dict.fromkeys(report_attachment_paths + photo_attachment_paths)
         )
 
-        if os.name == "nt":
-            try:
-                import pythoncom
-                import win32com.client
-
-                pythoncom.CoInitialize()
-                outlook = win32com.client.Dispatch("Outlook.Application")
-                mail = outlook.CreateItem(0)
-                mail.To = ";".join(recipients)
-                mail.Subject = subject
-                mail.Body = body
-                for attachment_path in attachment_paths:
-                    mail.Attachments.Add(os.path.abspath(attachment_path))
-                mail.Display(False)
-                return
-            except Exception as exc:
-                # Outlook COM can fail with RPC_E_SERVERFAULT (for example,
-                # when Outlook is restarting or unavailable). In that case
-                # create an RFC822 .eml draft with the company PDFs attached.
-                try:
-                    import mimetypes
-                    import tempfile
-                    from email.message import EmailMessage
-                    from email import policy
-
-                    draft = EmailMessage()
-                    draft["To"] = "; ".join(recipients)
-                    draft["Subject"] = subject
-                    draft["X-Unsent"] = "1"
-                    draft.set_content(body, subtype="plain", charset="utf-8")
-
-                    for attachment_path in attachment_paths:
-                        absolute_path = os.path.abspath(attachment_path)
-                        file_name = os.path.basename(absolute_path)
-                        guessed_type, _encoding = mimetypes.guess_type(file_name)
-                        main_type, sub_type = (
-                            guessed_type.split("/", 1)
-                            if guessed_type
-                            else ("application", "octet-stream")
-                        )
-                        with open(absolute_path, "rb") as attachment_file:
-                            draft.add_attachment(
-                                attachment_file.read(),
-                                maintype=main_type,
-                                subtype=sub_type,
-                                filename=file_name,
-                            )
-
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        suffix=".eml",
-                        delete=False,
-                    ) as draft_file:
-                        draft_file.write(draft.as_bytes(policy=policy.default))
-                        draft_path = draft_file.name
-
-                    os.startfile(draft_path)
-                    show_message_popup(
-                        "Email",
-                        "Το Outlook δεν ήταν διαθέσιμο μέσω COM.\n"
-                        "Ανοίχτηκε το draft ως αρχείο .eml "
-                        f"με {len(attachment_paths)} επισυνάψεις.",
-                    )
-                    return
-                except Exception as fallback_exc:
-                    show_message_popup(
-                        S["TITLES"].get("ERROR", "Σφάλμα"),
-                        "Δεν ήταν δυνατή η δημιουργία draft στο Outlook:\n"
-                        f"{exc}\n\nFallback .eml:\n{fallback_exc}",
-                    )
-                    return
-
-        import urllib.parse
-
-        mailto = "mailto:" + ",".join(recipients)
-        subject_encoded = urllib.parse.quote(subject or "", safe="")
-        body_encoded = urllib.parse.quote(body or "", safe="")
-        webbrowser.open(f"{mailto}?subject={subject_encoded}&body={body_encoded}")
+        try:
+            draft_path = create_eml_draft(
+                recipients,
+                subject,
+                body,
+                attachment_paths,
+            )
+            open_email_draft(draft_path)
+            show_message_popup(
+                "Email",
+                "Ανοίχτηκε το draft ως αρχείο .eml "
+                f"με {len(attachment_paths)} επισυνάψεις.",
+            )
+        except Exception as exc:
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                f"Δεν ήταν δυνατή η δημιουργία του αρχείου .eml:\n{exc}",
+            )
 
     def show_inspection_menu_popup(self, instance=None):
         try:
@@ -19048,7 +19143,7 @@ class SubstationApp(App):
                        operations_count,
                       sf6_leakage_kg, sf6_leak_methodology,
                        sf6_n2_fa, h2o_fa, so2_fa, sf6_n2_fb, h2o_fb, so2_fb, sf6_n2_fc, h2o_fc, so2_fc,
-                       vidar_fa, vidar_fb, vidar_fc, data_json
+                       vidar_fa, vidar_fb, vidar_fc, data_json, work_date
                 FROM maintenance_elements
                 WHERE maintenance_id = ?
             """,
@@ -19107,6 +19202,11 @@ class SubstationApp(App):
                     },
                     "measurements_enabled": has_saved_measurements,
                     "extra_measurements": extra_measurements,
+                    "work_date": (
+                        str(row[33]).strip()[:10]
+                        if len(row) > 33 and row[33]
+                        else str(maintenance_record[2] or "")[:10]
+                    ),
                 }
                 # Load pending tasks if this maintenance was previously saved as incomplete
                 c.execute(
@@ -21925,6 +22025,32 @@ class SubstationApp(App):
                             minimum_height=details_container.setter("height")
                         )
 
+                        work_date_row = BoxLayout(
+                            size_hint_y=None, height=34, spacing=6
+                        )
+                        work_date_row.add_widget(
+                            Label(
+                                text="Ημερομηνία συντήρησης στοιχείου:",
+                                size_hint_x=0.55,
+                            )
+                        )
+                        element_work_date = TextInput(
+                            hint_text="YYYY-MM-DD",
+                            text=(
+                                str(
+                                    (existing_elements_data.get(eid) or {}).get(
+                                        "work_date"
+                                    )
+                                    or str(prefill_data.get("date_time") or "")[:10]
+                                    or str(_get_maintenance_datetime_value() or "")[:10]
+                                )
+                            ),
+                            size_hint_x=0.45,
+                            multiline=False,
+                        )
+                        work_date_row.add_widget(element_work_date)
+                        details_container.add_widget(work_date_row)
+
                         elem_comments = TextInput(
                             hint_text="Παρατηρήσεις για αυτό το στοιχείο...",
                             size_hint_y=None,
@@ -23520,6 +23646,7 @@ class SubstationApp(App):
                         # Save into per-element storage (use eid)
                         element_widgets.setdefault(eid, {})
                         element_widgets[eid]["details_container"] = details_container
+                        element_widgets[eid]["work_date"] = element_work_date
                         element_widgets[eid]["comments"] = elem_comments
                         element_widgets[eid]["measurements"] = measurements
                         element_widgets[eid]["ops_count_input"] = ops_count_input
@@ -23724,6 +23851,14 @@ class SubstationApp(App):
                         continue
                     widgets = element_widgets[elem_id]
                     widgets["ensure_details"]()
+                    work_date_widget = widgets.get("work_date")
+                    if (
+                        elem_id not in existing_elements_data
+                        and work_date_widget is not None
+                    ):
+                        work_date_widget.text = str(
+                            prefill_data.get("date_time") or ""
+                        ).strip()[:10]
                     if elem_id in incomplete_elements:
                         widgets[
                             "label"
@@ -23764,6 +23899,12 @@ class SubstationApp(App):
                     )
                     data = normalized_data
                     comments_widget.text = data.get("element_comments", "")
+                    work_date_widget = widgets.get("work_date")
+                    if work_date_widget is not None:
+                        work_date_widget.text = (
+                            str(data.get("work_date") or "").strip()[:10]
+                            or str(maintenance_record[2] or "")[:10]
+                        )
 
                     measurements = widgets["measurements"] or {}
                     if measurements:
@@ -24261,13 +24402,37 @@ class SubstationApp(App):
                 user_name = str(responsible_spinner.text or "").strip()
                 if user_name == S["MESSAGES"].get("SELECT_PROMPT", "Επιλογή"):
                     user_name = ""
-            _previous_element_ids = []
+            _previous_work_dates = {}
             if maintenance_id:
                 c.execute(
-                    "SELECT element_id FROM maintenance_elements WHERE maintenance_id=?",
+                    "SELECT element_id, work_date FROM maintenance_elements WHERE maintenance_id=?",
                     (maintenance_id,),
                 )
-                _previous_element_ids = [row[0] for row in (c.fetchall() or [])]
+                previous_element_rows = c.fetchall() or []
+                _previous_work_dates = {
+                    row[0]: str(row[1]).strip()[:10] if row[1] else ""
+                    for row in previous_element_rows
+                }
+            for elem_id, widgets in selected_elements:
+                work_date_widget = (widgets or {}).get("work_date")
+                work_date_value = (
+                    str(getattr(work_date_widget, "text", "") or "").strip()
+                    if work_date_widget is not None
+                    else (
+                        _previous_work_dates.get(elem_id)
+                        or str(maintenance_date or "")[:10]
+                    )
+                )
+                try:
+                    datetime.strptime(work_date_value, "%Y-%m-%d")
+                except ValueError:
+                    element_name = widgets.get("display") or elem_id
+                    show_message_popup(
+                        S["TITLES"].get("ERROR", "Σφάλμα"),
+                        f"Λανθασμένη ημερομηνία για το στοιχείο {element_name}.\n"
+                        "Χρησιμοποιήστε τη μορφή YYYY-MM-DD.",
+                    )
+                    return
             maintenance_name = self._compose_maintenance_name(
                 substation_input.text,
                 maintenance_date,
@@ -24395,6 +24560,12 @@ class SubstationApp(App):
 
             # Insert maintenance elements and update their maintenance_date
             for elem_id, widgets in selected_elements:
+                work_date_widget = (widgets or {}).get("work_date")
+                work_date = str(
+                    getattr(work_date_widget, "text", "")
+                    or _previous_work_dates.get(elem_id)
+                    or str(maintenance_date or "")[:10]
+                ).strip()[:10]
                 # Prepare measurement values
                 measurements = widgets["measurements"]
 
@@ -24742,8 +24913,8 @@ class SubstationApp(App):
                          operations_count,
                         sf6_leakage_kg, sf6_leak_methodology,
                          sf6_n2_fa, h2o_fa, so2_fa, sf6_n2_fb, h2o_fb, so2_fb, sf6_n2_fc, h2o_fc, so2_fc,
-                         vidar_fa, vidar_fb, vidar_fc, data_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         vidar_fa, vidar_fb, vidar_fc, data_json, work_date)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             maintenance_id,
                             elem_id,
@@ -24779,6 +24950,7 @@ class SubstationApp(App):
                             vidar_vals.get("vidar_fb"),
                             vidar_vals.get("vidar_fc"),
                             data_json,
+                            work_date,
                         ),
                     )
 
@@ -24807,12 +24979,13 @@ class SubstationApp(App):
                     extra = self._serialize_measurements_for_storage(measurements)
                     data_json = json.dumps(extra, ensure_ascii=False) if extra else None
                     c.execute(
-                        "INSERT INTO maintenance_elements (maintenance_id, element_id, element_comments, data_json) VALUES (?, ?, ?, ?)",
+                        "INSERT INTO maintenance_elements (maintenance_id, element_id, element_comments, data_json, work_date) VALUES (?, ?, ?, ?, ?)",
                         (
                             maintenance_id,
                             elem_id,
                             _get_element_comments_text(widgets),
                             data_json,
+                            work_date,
                         ),
                     )
 
@@ -24861,6 +25034,14 @@ class SubstationApp(App):
                     {
                         "element_id": elem_id,
                         "element_comments": _get_element_comments_text(widgets),
+                        "work_date": str(
+                            getattr(
+                                (widgets or {}).get("work_date"),
+                                "text",
+                                "",
+                            )
+                            or str(maintenance_date or "")[:10]
+                        ).strip()[:10],
                     }
                 )
 

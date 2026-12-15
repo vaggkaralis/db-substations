@@ -117,6 +117,7 @@ def init_db(db_path: str = None) -> sqlite3.Connection:
             maintenance_id INTEGER NOT NULL,
             element_id INTEGER NOT NULL,
             element_comments TEXT,
+            work_date TEXT,
             sf6_leak_methodology TEXT,
             FOREIGN KEY(maintenance_id) REFERENCES maintenance(id) ON DELETE CASCADE,
             FOREIGN KEY(element_id) REFERENCES elements(id) ON DELETE CASCADE
@@ -844,6 +845,24 @@ def init_db(db_path: str = None) -> sqlite3.Connection:
     # Add measurement fields to maintenance_elements table for circuit breakers
     cursor.execute("PRAGMA table_info(maintenance_elements)")
     maint_elem_columns = [column[1] for column in cursor.fetchall()]
+
+    if "work_date" not in maint_elem_columns:
+        try:
+            cursor.execute("ALTER TABLE maintenance_elements ADD COLUMN work_date TEXT")
+        except Exception:
+            pass
+
+    cursor.execute(
+        """
+        UPDATE maintenance_elements
+        SET work_date = (
+            SELECT substr(m.date_time, 1, 10)
+            FROM maintenance m
+            WHERE m.id = maintenance_elements.maintenance_id
+        )
+        WHERE work_date IS NULL OR trim(work_date) = ''
+        """
+    )
 
     # SF6 leakage measurement (kg)
     if "sf6_leakage_kg" not in maint_elem_columns:
