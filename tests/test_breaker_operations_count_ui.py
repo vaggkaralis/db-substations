@@ -1,7 +1,9 @@
 import DBrun
 import dbsubstations.strings as packaged_strings
 import json
+import reports
 import sqlite3
+from database import init_db
 import kivy.uix.popup as popup_module
 import strings
 from kivy.uix.boxlayout import BoxLayout
@@ -63,6 +65,205 @@ def test_breaker_operations_count_row_shows_last_value(monkeypatch):
         object.__new__(DBrun.SubstationApp), {"operations_count": 321}
     )
     assert "Αριθμός Χειρισμών: 321" in summary
+
+
+def test_breaker_operations_count_row_shows_last_value_date(monkeypatch):
+    monkeypatch.setattr(DBrun, "BoxLayout", BoxLayout)
+    monkeypatch.setattr(DBrun, "Label", Label)
+    monkeypatch.setattr(DBrun, "TextInput", TextInput)
+
+    app = object.__new__(DBrun.SubstationApp)
+
+    row, _ops_input = app._build_breaker_operations_count_row(
+        321,
+        "2026-12-15 09:00",
+    )
+    texts = _collect_texts(row)
+    assert "Τελευταία τιμή: (15/12/2026): 321" in texts
+
+
+def test_previous_operations_count_excludes_current_maintenance():
+    conn = init_db(":memory:")
+    cur = conn.cursor()
+    cur.execute("INSERT INTO substations (id, name) VALUES (?, ?)", (1, "S1"))
+    cur.execute(
+        """
+        INSERT INTO elements (id, substation_id, element_type, name, breaker_category)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (11, 1, "Διακόπτης ΜΤ", "Q1", "SF6"),
+    )
+    cur.executemany(
+        """
+        INSERT INTO maintenance (id, substation_id, date_time)
+        VALUES (?, ?, ?)
+        """,
+        [
+            (100, 1, "2026-12-15 09:00"),
+            (101, 1, "2026-12-16 09:00"),
+        ],
+    )
+    cur.executemany(
+        """
+        INSERT INTO maintenance_elements (maintenance_id, element_id, operations_count)
+        VALUES (?, ?, ?)
+        """,
+        [
+            (100, 11, 444),
+            (101, 11, 555),
+        ],
+    )
+    conn.commit()
+
+    app = object.__new__(DBrun.SubstationApp)
+    last_map = app._get_previous_operations_count_map(
+        cur,
+        [11],
+        current_maintenance_id=101,
+        current_maintenance_datetime="2026-12-16 09:00",
+    )
+
+    assert last_map[11] == 444
+
+
+def test_previous_measurement_summary_includes_previous_date_and_values():
+    conn = init_db(":memory:")
+    cur = conn.cursor()
+    cur.execute("INSERT INTO substations (id, name) VALUES (?, ?)", (1, "S1"))
+    cur.execute(
+        """
+        INSERT INTO elements (id, substation_id, element_type, name, breaker_category)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (11, 1, "Διακόπτης ΜΤ", "Q1", "SF6"),
+    )
+    cur.executemany(
+        """
+        INSERT INTO maintenance (id, substation_id, date_time)
+        VALUES (?, ?, ?)
+        """,
+        [
+            (100, 1, "2026-12-15 09:00"),
+            (101, 1, "2026-12-16 09:00"),
+        ],
+    )
+    cur.execute(
+        """
+        INSERT INTO maintenance_elements (
+            maintenance_id, element_id, contact_resistance_fa_fa, operations_count
+        )
+        VALUES (?, ?, ?, ?)
+        """,
+        (100, 11, 12.5, 444),
+    )
+    cur.execute(
+        """
+        INSERT INTO maintenance_elements (
+            maintenance_id, element_id, contact_resistance_fa_fa, operations_count
+        )
+        VALUES (?, ?, ?, ?)
+        """,
+        (101, 11, 14.2, 555),
+    )
+    conn.commit()
+
+    app = object.__new__(DBrun.SubstationApp)
+    snapshot_map = app._get_previous_measurement_snapshot_map(
+        cur,
+        [11],
+        current_maintenance_id=101,
+        current_maintenance_datetime="2026-12-16 09:00",
+    )
+    previous_date, previous_summary = app._build_previous_measurement_summary(
+        snapshot_map[11]
+    )
+
+    assert previous_date == "15/12/2026"
+    assert "Αριθμός Χειρισμών" in previous_summary
+    assert "444" in previous_summary
+    assert "12.5" in previous_summary
+
+
+def test_format_previous_measurement_label_with_date_and_unit():
+    app = object.__new__(DBrun.SubstationApp)
+    text = app._format_previous_measurement_label(
+        {"ins_closed_fa": "2.5", "ins_closed_fa_unit": "GΩ"},
+        "ins_closed_fa",
+        date_text="15/12/2026",
+        unit_key="ins_closed_fa_unit",
+    )
+    assert text == "Προηγ.: 2.5 GΩ (15/12/2026)"
+
+
+def test_generate_mv_company_report_uses_loader_wrapper(monkeypatch):
+    app = object.__new__(DBrun.SubstationApp)
+    calls = {"loader": 0, "report": 0}
+
+    def fake_loader(callback):
+        calls["loader"] += 1
+        callback()
+        return "loader-result"
+
+    def fake_report(_app, maintenance_id, element_id, element_name):
+        calls["report"] += 1
+        assert maintenance_id == 101
+        assert element_id == 11
+        assert element_name == "Q1"
+        return "report-result"
+
+    monkeypatch.setattr(app, "_run_company_pdf_with_loader", fake_loader)
+    monkeypatch.setattr(reports, "generate_mv_company_report", fake_report)
+
+    result = app.generate_mv_company_report(101, 11, "Q1")
+
+    assert result == "loader-result"
+    assert calls == {"loader": 1, "report": 1}
+
+
+def test_responsible_sync_keeps_existing_crew_selections():
+    app = object.__new__(DBrun.SubstationApp)
+    crew_checks = {
+        1: type("CheckBox", (), {"active": False, "disabled": False})(),
+        2: type("CheckBox", (), {"active": True, "disabled": False})(),
+        3: type("CheckBox", (), {"active": True, "disabled": False})(),
+    }
+
+    app._apply_responsible_selection_to_crew_checks(
+        crew_checks,
+        inactive_locked_crew_ids={3},
+        selected_responsible_pid=1,
+        previous_responsible_pid=1,
+    )
+
+    assert crew_checks[1].active is True
+    assert crew_checks[1].disabled is True
+    assert crew_checks[2].active is True
+    assert crew_checks[2].disabled is False
+    assert crew_checks[3].active is True
+    assert crew_checks[3].disabled is True
+
+
+def test_responsible_sync_clears_previous_responsible_only():
+    app = object.__new__(DBrun.SubstationApp)
+    crew_checks = {
+        1: type("CheckBox", (), {"active": True, "disabled": True})(),
+        2: type("CheckBox", (), {"active": False, "disabled": False})(),
+        5: type("CheckBox", (), {"active": True, "disabled": False})(),
+    }
+
+    app._apply_responsible_selection_to_crew_checks(
+        crew_checks,
+        inactive_locked_crew_ids=set(),
+        selected_responsible_pid=2,
+        previous_responsible_pid=1,
+    )
+
+    assert crew_checks[1].active is False
+    assert crew_checks[1].disabled is False
+    assert crew_checks[2].active is True
+    assert crew_checks[2].disabled is True
+    assert crew_checks[5].active is True
+    assert crew_checks[5].disabled is False
 
 
 def test_selected_element_details_are_restored_during_bulk_edit_load():

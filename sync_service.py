@@ -181,10 +181,44 @@ def _tracker_matches_fingerprint(entry: dict | None, fingerprint: dict) -> bool:
 
 
 def _archive_processed_file(src_path: str, dst_dir: str, original_name: str) -> str:
-    archived_name = f"{_timestamp_slug()}_{original_name}"
-    dst_path = os.path.join(dst_dir, archived_name)
-    _safe_move(src_path, dst_path)
+    dst_path = os.path.join(dst_dir, original_name)
+    os.makedirs(dst_dir, exist_ok=True)
+
+    if os.path.exists(dst_path):
+        needs_separator = False
+        if os.path.getsize(dst_path) > 0:
+            with open(dst_path, "rb") as existing_fh:
+                existing_fh.seek(-1, os.SEEK_END)
+                needs_separator = existing_fh.read(1) not in (b"\n", b"\r")
+
+        with open(src_path, "r", encoding="utf-8") as src_fh:
+            incoming = src_fh.read()
+
+        if incoming:
+            with open(dst_path, "a", encoding="utf-8") as dst_fh:
+                if needs_separator:
+                    dst_fh.write("\n")
+                dst_fh.write(incoming)
+        os.remove(src_path)
+    else:
+        _safe_move(src_path, dst_path)
     return dst_path
+
+
+def _extract_original_sync_filename(filename: str) -> str:
+    parts = filename.split("_", 3)
+    if len(parts) < 4:
+        return filename
+    if (
+        len(parts[0]) == 8
+        and len(parts[1]) == 6
+        and len(parts[2]) == 6
+        and parts[0].isdigit()
+        and parts[1].isdigit()
+        and parts[2].isdigit()
+    ):
+        return "_".join(parts[3:])
+    return filename
 
 
 def _detect_self_origin_file(file_path: str, device_id: str) -> bool:
@@ -957,12 +991,8 @@ def process_sync_inbox(
                 continue
             if not item.lower().endswith((".json", ".jsonl")):
                 continue
-            # Extract original filename (remove timestamp prefix if present)
-            parts = item.split("_", 3)
-            if len(parts) >= 4:  # yyyymmdd_hhmmss_ffffff_originalname
-                original_name = "_".join(parts[3:])
-            else:
-                original_name = item
+            # Extract original filename (remove legacy timestamp prefix if present)
+            original_name = _extract_original_sync_filename(item)
             # Only add if not already processed in this sync cycle
             # (to avoid duplicates from pending and accepted)
             if original_name in seen_original_names:

@@ -1,4 +1,5 @@
 import DBrun
+import sync_service
 
 
 class _FakeConn:
@@ -61,3 +62,33 @@ def test_keep_mine_conflict_resolution_skips_missing_local_record(monkeypatch):
 
     assert result == {"filename": "conflict.jsonl"}
     assert resolved == [("conflict.jsonl", "keep_mine")]
+
+
+def test_export_pending_changes_appends_to_daily_user_file(tmp_path, monkeypatch):
+    app = object.__new__(DBrun.SubstationApp)
+    app.db_path = str(tmp_path / "main.db")
+    app._pending_changes = [
+        {"operation": "insert", "table": "substations", "data": {"id": 1}}
+    ]
+    app._update_sync_button_status = lambda: None
+
+    sync_root = tmp_path / "sync_root"
+    monkeypatch.setattr(
+        sync_service, "resolve_sync_root", lambda _db_path: str(sync_root)
+    )
+    monkeypatch.setattr(sync_service, "get_sync_device_id", lambda: "device-1")
+    monkeypatch.setattr(DBrun, "get_current_user", lambda: {"name": "Test User"})
+
+    first_path = app._export_pending_changes(show_popup=False)
+
+    app._pending_changes = [
+        {"operation": "update", "table": "substations", "data": {"id": 1}}
+    ]
+    second_path = app._export_pending_changes(show_popup=False)
+
+    assert first_path == second_path
+
+    with open(first_path, "r", encoding="utf-8") as fh:
+        rows = [line.strip() for line in fh if line.strip()]
+
+    assert len(rows) == 2

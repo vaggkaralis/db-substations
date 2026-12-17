@@ -247,6 +247,90 @@ def test_process_sync_inbox_fast_archives_pending_files_from_shared_tracker(tmp_
     conn.close()
 
 
+def test_process_sync_inbox_reuses_daily_user_archive_file(tmp_path):
+    db_path = tmp_path / "main.db"
+    conn = init_db(str(db_path))
+    _seed_db(conn)
+
+    sync_root = tmp_path / "sync_exchange"
+    pending = sync_root / "inbox" / "pending"
+    accepted_dir = sync_root / "inbox" / "processed" / "accepted"
+    pending.mkdir(parents=True, exist_ok=True)
+    local_tracker = tmp_path / "local_tracker.json"
+
+    daily_filename = "desktop_20261217_test_user.jsonl"
+    payload1 = {"operation": "insert", "table": "substations", "data": {"id": 1}}
+    payload2 = {"operation": "insert", "table": "substations", "data": {"id": 1}}
+
+    (pending / daily_filename).write_text(
+        json.dumps(payload1, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    process_sync_inbox(
+        conn,
+        str(sync_root),
+        actor="pytest-1",
+        local_tracker_path=str(local_tracker),
+    )
+
+    (pending / daily_filename).write_text(
+        json.dumps(payload2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    process_sync_inbox(
+        conn,
+        str(sync_root),
+        actor="pytest-2",
+        local_tracker_path=str(local_tracker),
+    )
+
+    accepted_files = list(accepted_dir.glob("*.jsonl"))
+    assert len(accepted_files) == 1
+    assert accepted_files[0].name == daily_filename
+    lines = accepted_files[0].read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    conn.close()
+
+
+def test_process_sync_inbox_reads_accepted_daily_filename_with_underscores(tmp_path):
+    source_db = tmp_path / "source.db"
+    source_conn = init_db(str(source_db))
+    _seed_db(source_conn)
+
+    sync_root = tmp_path / "sync_exchange"
+    pending = sync_root / "inbox" / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+
+    filename = "desktop_20261217_test_user.jsonl"
+    payload = {
+        "operation": "insert",
+        "table": "substations",
+        "data": {"id": 1, "name": "S1", "location": "L1"},
+    }
+    (pending / filename).write_text(
+        json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    process_sync_inbox(
+        source_conn,
+        str(sync_root),
+        actor="pytest-source",
+        local_tracker_path=str(tmp_path / "source_tracker.json"),
+    )
+    source_conn.close()
+
+    target_db = tmp_path / "target.db"
+    target_conn = init_db(str(target_db))
+    _seed_db(target_conn)
+
+    summary = process_sync_inbox(
+        target_conn,
+        str(sync_root),
+        actor="pytest-target",
+        local_tracker_path=str(tmp_path / "target_tracker.json"),
+    )
+    assert summary["processed"] == 1
+    target_conn.close()
+
+
 def test_create_snapshot_and_prune_hot(tmp_path):
     db_path = tmp_path / "main.db"
     conn = init_db(str(db_path))

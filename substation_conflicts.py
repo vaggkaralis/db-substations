@@ -188,6 +188,24 @@ def detect_substation_conflicts(conn, substation_id):
         """,
         (int(substation_id),),
     ).fetchall()
+    manufacture_year_columns = {
+        str(column[1])
+        for column in conn.execute("PRAGMA table_info(elements)").fetchall()
+    }
+    manufacture_years = {}
+    if "manufacture_year" in manufacture_year_columns:
+        manufacture_year_rows = conn.execute(
+            """
+            SELECT id, manufacture_year
+            FROM elements
+            WHERE substation_id=?
+            """,
+            (int(substation_id),),
+        ).fetchall()
+        manufacture_years = {
+            int(element_id): str(manufacture_year or "").strip()
+            for element_id, manufacture_year in manufacture_year_rows
+        }
 
     hv_type = "Διακόπτης ΥΤ"
     mv_type = "Διακόπτης ΜΤ"
@@ -233,6 +251,26 @@ def detect_substation_conflicts(conn, substation_id):
         if serial_value:
             serials.setdefault(serial_value.casefold(), []).append(
                 (int(elem_id), name_value, serial_value)
+            )
+
+        element_display_name = name_value or f"#{int(elem_id)}"
+        if not serial_value:
+            add_issue(
+                "missing_serial_number",
+                "Στοιχείο χωρίς σειριακό αριθμό",
+                int(elem_id),
+                f"Το στοιχείο «{element_display_name}» (ID {elem_id}) δεν έχει σειριακό αριθμό.",
+                severity="warning",
+            )
+
+        manufacture_year = manufacture_years.get(int(elem_id), "")
+        if not manufacture_year or manufacture_year == "0":
+            add_issue(
+                "missing_manufacture_year",
+                "Στοιχείο χωρίς έτος κατασκευής",
+                int(elem_id),
+                f"Το στοιχείο «{element_display_name}» (ID {elem_id}) δεν έχει έτος κατασκευής.",
+                severity="warning",
             )
 
     for normalized, entries in sorted(names.items()):

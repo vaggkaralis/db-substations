@@ -173,6 +173,21 @@ def test_maintenance_layout_work_is_coalesced():
         'elements_container.bind(minimum_height=elements_container.setter("height"))'
         in source
     )
+
+
+def test_maintenance_history_elements_include_work_date_marker():
+    from pathlib import Path
+
+    source = (
+        Path(__file__)
+        .resolve()
+        .parents[1]
+        .joinpath("DBrun.py")
+        .read_text(encoding="utf-8")
+    )
+
+    assert "me.work_date" in source
+    assert "Ημ. συντήρησης:" in source
     assert "content_layout.do_layout()" not in source
     assert "parent_was_dismissed = bool(parent_popup)" in source
     assert "Clock.schedule_once(lambda _dt: popup.open(), 0)" in source

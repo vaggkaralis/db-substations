@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import reports
 from pdf_reports import MaintenanceReportGenerator
 
 
@@ -224,3 +225,59 @@ def test_collect_company_report_attachments(tmp_path):
         conn, 10, element_ids=[2]
     )
     assert first_day_attachments == [str(second_pdf)]
+
+
+def test_company_report_output_path_uses_element_work_date(tmp_path, monkeypatch):
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE maintenance (
+            id INTEGER PRIMARY KEY,
+            substation_id INTEGER,
+            date_time TEXT
+        );
+        CREATE TABLE substations (
+            id INTEGER PRIMARY KEY,
+            name TEXT
+        );
+        CREATE TABLE maintenance_elements (
+            maintenance_id INTEGER,
+            element_id INTEGER,
+            work_date TEXT
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO substations (id, name) VALUES (?, ?)",
+        (1, "SUB1"),
+    )
+    conn.execute(
+        "INSERT INTO maintenance (id, substation_id, date_time) VALUES (?, ?, ?)",
+        (101, 1, "2026-12-10 09:00"),
+    )
+    conn.execute(
+        "INSERT INTO maintenance_elements (maintenance_id, element_id, work_date) VALUES (?, ?, ?)",
+        (101, 11, "2026-12-16"),
+    )
+    conn.commit()
+
+    class _App:
+        def __init__(self, _conn):
+            self.conn = _conn
+
+    monkeypatch.setattr(
+        "report_sync.get_or_prompt_report_path",
+        lambda *_args, **_kwargs: {
+            "path": str(tmp_path / "dummy.pdf"),
+            "error": None,
+        },
+    )
+
+    output_path = reports._company_report_output_path(
+        _App(conn),
+        maintenance_id=101,
+        element_id=11,
+        gate_value="ΠΥΛΗ 1",
+        element_name="Element 11",
+    )
+    assert Path(output_path).name.startswith("20261216_")

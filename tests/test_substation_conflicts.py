@@ -21,6 +21,7 @@ def _create_schema(conn):
             is_main_switch INTEGER,
             operating_status TEXT,
             element_model_id INTEGER,
+            manufacture_year TEXT,
             split_mv_gates INTEGER DEFAULT 0
         );
         CREATE TABLE element_models (
@@ -313,8 +314,8 @@ def test_existing_conflict_checks_are_problems_by_default():
     conn.execute("INSERT INTO substations VALUES (1, 'Υποσταθμός 1')")
     conn.execute(
         "INSERT INTO elements "
-        "(id,substation_id,element_type,name,serial_number,gate,hemizygos,is_main_switch) "
-        "VALUES (1,1,'Μετασχηματιστής','T1','S1','','',0)"
+        "(id,substation_id,element_type,name,serial_number,manufacture_year,gate,hemizygos,is_main_switch) "
+        "VALUES (1,1,'Μετασχηματιστής','T1','S1','2020','','',0)"
     )
     conn.commit()
 
@@ -325,6 +326,39 @@ def test_existing_conflict_checks_are_problems_by_default():
         for issue in issues
         if issue["type"] != "missing_manual"
     )
+
+
+def test_missing_serial_and_manufacture_year_are_warnings():
+    conn = sqlite3.connect(":memory:")
+    _create_schema(conn)
+    conn.execute("INSERT INTO substations VALUES (1, 'Υποσταθμός 1')")
+    conn.executemany(
+        "INSERT INTO elements "
+        "(id,substation_id,element_type,name,serial_number,manufacture_year,gate,hemizygos,is_main_switch) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        [
+            (1, 1, "Διακόπτης ΜΤ", "MV 1", "", "", "ΠΥΛΗ 1", "Ημιζυγός 1", 1),
+            (2, 1, "Διακόπτης ΜΤ", "MV 2", "S-2", "2022", "ΠΥΛΗ 1", "Ημιζυγός 1", 0),
+        ],
+    )
+    conn.commit()
+
+    issues = detect_substation_conflicts(conn, 1)
+    missing_serial = [
+        issue for issue in issues if issue["type"] == "missing_serial_number"
+    ]
+    missing_year = [
+        issue for issue in issues if issue["type"] == "missing_manufacture_year"
+    ]
+
+    assert len(missing_serial) == 1
+    assert "MV 1" in missing_serial[0]["message"]
+    assert "(ID 1)" in missing_serial[0]["message"]
+    assert missing_serial[0]["severity"] == "warning"
+    assert len(missing_year) == 1
+    assert "MV 1" in missing_year[0]["message"]
+    assert "(ID 1)" in missing_year[0]["message"]
+    assert missing_year[0]["severity"] == "warning"
 
 
 def test_missing_manual_is_warning():

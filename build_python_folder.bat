@@ -125,7 +125,14 @@ set "LAUNCHER=%OUT_DIR%\00_Start_SubstationManager.bat"
     echo ^)
     echo.
     echo echo Launching Substation Manager...
-    echo "%%VENV_DIR%%\Scripts\python.exe" DBrun.py
+    echo set "APP_PYTHON_EXE=%%VENV_DIR%%\Scripts\python.exe"
+    echo set "APP_PYTHONW_EXE=%%VENV_DIR%%\Scripts\pythonw.exe"
+    echo if exist "%%APP_PYTHONW_EXE%%" ^(
+    echo ^    start "" "%%APP_PYTHONW_EXE%%" DBrun.py
+    echo ^    exit /b 0
+    echo ^)
+    echo echo Warning: pythonw.exe was not found. Launching with python.exe may keep a terminal window open.
+    echo "%%APP_PYTHON_EXE%%" DBrun.py
     echo exit /b %%ERRORLEVEL%%
     echo.
     echo :load_python_runtime_config

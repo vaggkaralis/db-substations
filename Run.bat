@@ -31,7 +31,8 @@ if not defined PYTHONW_EXE if exist "%PYTHON_DIR%pythonw.exe" set "PYTHONW_EXE=%
 
 if defined PYTHONW_EXE (
 	echo Χρήση PythonW από: %PYTHONW_EXE%
-	"%PYTHONW_EXE%" DBrun.py
+	start "" "%PYTHONW_EXE%" DBrun.py
+	exit /b 0
 ) else (
 	echo Χρήση Python από: %PYTHON_EXE%
 	echo Προειδοποίηση: Δεν βρέθηκε pythonw.exe, εκκίνηση με python.exe.

@@ -3038,10 +3038,14 @@ class SubstationAndroidApp(App):
             conflict_issues = []
 
         problem_issues = [
-            issue for issue in conflict_issues if issue.get("type") == "problem"
+            issue
+            for issue in conflict_issues
+            if str(issue.get("severity", "problem")).strip().casefold() != "warning"
         ]
         warning_issues = [
-            issue for issue in conflict_issues if issue.get("type") == "warning"
+            issue
+            for issue in conflict_issues
+            if str(issue.get("severity", "problem")).strip().casefold() == "warning"
         ]
 
         if problem_issues or warning_issues:

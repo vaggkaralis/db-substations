@@ -1888,7 +1888,7 @@ def generate_mv_sf6_company_report(
     cursor.execute(
         """
         SELECT
-            m.date_time,
+            COALESCE(NULLIF(me.work_date, ''), m.date_time),
             m.overall_comments,
             m.maintenance_type,
             m.user_name,
@@ -1908,13 +1908,15 @@ def generate_mv_sf6_company_report(
             e.operations_count,
             e.breaker_category
         FROM maintenance m
+        JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
         JOIN substations s ON s.id = m.substation_id
         LEFT JOIN people p ON p.id = m.responsible_id
         JOIN elements e ON e.id = ?
         LEFT JOIN element_models em ON em.id = e.element_model_id
         WHERE m.id = ?
         """,
-        (element_id, maintenance_id),
+        (element_id, element_id, maintenance_id),
     )
     header = cursor.fetchone()
     if not header:
@@ -2440,7 +2442,7 @@ def generate_mv_vacuum_company_report(
     cursor.execute(
         """
         SELECT
-            m.date_time,
+            COALESCE(NULLIF(me.work_date, ''), m.date_time),
             m.maintenance_type,
             m.user_name,
             s.name,
@@ -2454,13 +2456,15 @@ def generate_mv_vacuum_company_report(
             em.model_name,
             e.operations_count
         FROM maintenance m
+        JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
         JOIN substations s ON s.id = m.substation_id
         LEFT JOIN people p ON p.id = m.responsible_id
         JOIN elements e ON e.id = ?
         LEFT JOIN element_models em ON em.id = e.element_model_id
         WHERE m.id = ?
         """,
-        (element_id, maintenance_id),
+        (element_id, element_id, maintenance_id),
     )
     header = cursor.fetchone()
     if not header:
@@ -2934,7 +2938,7 @@ def generate_mv_oil_company_report(
     cursor.execute(
         """
         SELECT
-            m.date_time,
+            COALESCE(NULLIF(me.work_date, ''), m.date_time),
             m.overall_comments,
             m.maintenance_type,
             m.user_name,
@@ -2955,13 +2959,15 @@ def generate_mv_oil_company_report(
             e.operations_count,
             e.breaker_category
         FROM maintenance m
+        JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
         JOIN substations s ON s.id = m.substation_id
         LEFT JOIN people p ON p.id = m.responsible_id
         JOIN elements e ON e.id = ?
         LEFT JOIN element_models em ON em.id = e.element_model_id
         WHERE m.id = ?
         """,
-        (element_id, maintenance_id),
+        (element_id, element_id, maintenance_id),
     )
     header = cursor.fetchone()
     if not header:

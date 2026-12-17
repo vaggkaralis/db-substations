@@ -384,3 +384,59 @@ def test_motor_drive_inherits_parent_date_retrospectively_when_stale():
         "SELECT maintenance_date FROM elements WHERE id=102"
     ).fetchone()[0]
     assert md_date == "2025-05-10"
+
+
+def test_refresh_maintenance_date_prefers_element_work_date():
+    conn = sqlite3.connect(":memory:")
+    cur = conn.cursor()
+    cur.executescript(
+        """
+        CREATE TABLE elements (
+            id INTEGER PRIMARY KEY,
+            substation_id INTEGER,
+            element_type TEXT,
+            parent_element_id INTEGER,
+            maintenance_date TEXT
+        );
+        CREATE TABLE maintenance (
+            id INTEGER PRIMARY KEY,
+            substation_id INTEGER,
+            date_time TEXT
+        );
+        CREATE TABLE maintenance_elements (
+            id INTEGER PRIMARY KEY,
+            maintenance_id INTEGER,
+            element_id INTEGER,
+            element_comments TEXT,
+            work_date TEXT
+        );
+        CREATE TABLE substations (
+            id INTEGER PRIMARY KEY,
+            last_maintenance TEXT
+        );
+        """
+    )
+
+    cur.execute(
+        "INSERT INTO substations (id, last_maintenance) VALUES (?, ?)", (1, None)
+    )
+    cur.execute(
+        "INSERT INTO elements (id, substation_id, element_type, parent_element_id, maintenance_date) VALUES (?, ?, ?, ?, ?)",
+        (11, 1, "Διακόπτης ΜΤ", None, None),
+    )
+    cur.execute(
+        "INSERT INTO maintenance (id, substation_id, date_time) VALUES (?, ?, ?)",
+        (101, 1, "2026-12-10 09:00"),
+    )
+    cur.execute(
+        "INSERT INTO maintenance_elements (maintenance_id, element_id, element_comments, work_date) VALUES (?, ?, ?, ?)",
+        (101, 11, "ok", "2026-12-16"),
+    )
+
+    _refresh_stored_maintenance_dates(cur, element_ids=[11], substation_ids=[1])
+    conn.commit()
+
+    element_date = cur.execute(
+        "SELECT maintenance_date FROM elements WHERE id=11"
+    ).fetchone()[0]
+    assert element_date == "2026-12-16"

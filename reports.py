@@ -889,12 +889,14 @@ def _company_report_output_path(
     cursor = app.conn.cursor()
     cursor.execute(
         """
-        SELECT m.date_time, s.name
+        SELECT COALESCE(NULLIF(me.work_date, ''), m.date_time), s.name
         FROM maintenance m
+        LEFT JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
         JOIN substations s ON s.id = m.substation_id
         WHERE m.id=?
         """,
-        (maintenance_id,),
+        (element_id, maintenance_id),
     )
     maintenance_row = cursor.fetchone()
     maintenance_date = (
@@ -1010,10 +1012,15 @@ def generate_mv_oil_company_report(
 
             show_confirm(
                 S["TITLES"].get("CONFIRM", "Επιβεβαίωση"),
-                f"Η εταιρική αναφορά υπάρχει ήδη:\n{output_path}\n\nΘέλετε αντικατάσταση;",
+                (
+                    f"Η εταιρική αναφορά υπάρχει ήδη:\n{output_path}\n\n"
+                    "Θέλετε αντικατάσταση ή άνοιγμα του υπάρχοντος;"
+                ),
                 yes_callback=replace_existing,
                 yes_text="ΑΝΤΙΚΑΤΑΣΤΑΣΗ",
-                no_text="ΑΚΥΡΩΣΗ",
+                no_text="ΑΝΟΙΓΜΑ",
+                no_callback=lambda: open_file(output_path),
+                cancel_text=S["BUTTONS"].get("CANCEL", "ΑΚΥΡΩΣΗ"),
             )
             return output_path
 
@@ -1115,10 +1122,15 @@ def generate_mv_company_report(
 
             show_confirm(
                 S["TITLES"].get("CONFIRM", "Επιβεβαίωση"),
-                f"Η εταιρική αναφορά υπάρχει ήδη:\n{output_path}\n\nΘέλετε αντικατάσταση;",
+                (
+                    f"Η εταιρική αναφορά υπάρχει ήδη:\n{output_path}\n\n"
+                    "Θέλετε αντικατάσταση ή άνοιγμα του υπάρχοντος;"
+                ),
                 yes_callback=replace_existing,
                 yes_text="ΑΝΤΙΚΑΤΑΣΤΑΣΗ",
-                no_text="ΑΚΥΡΩΣΗ",
+                no_text="ΑΝΟΙΓΜΑ",
+                no_callback=lambda: open_file(output_path),
+                cancel_text=S["BUTTONS"].get("CANCEL", "ΑΚΥΡΩΣΗ"),
             )
             return output_path
 

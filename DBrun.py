@@ -28,7 +28,7 @@ import threading
 import time
 import traceback
 import webbrowser
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import faulthandler
 from database import init_db
@@ -329,22 +329,25 @@ def _calculate_expanding_text_input_height(
 
 def _refresh_stored_maintenance_dates(cursor, *, element_ids=None, substation_ids=None):
     maintenance_columns = _get_table_columns(cursor, "maintenance")
+    maintenance_elements_columns = _get_table_columns(cursor, "maintenance_elements")
     element_columns = _get_table_columns(cursor, "elements")
     substation_columns = _get_table_columns(cursor, "substations")
     has_maintenance_type = "maintenance_type" in maintenance_columns
+    has_work_date = "work_date" in maintenance_elements_columns
 
     unique_element_ids = _unique_non_null_values(element_ids)
     if unique_element_ids and "maintenance_date" in element_columns:
         placeholders = ",".join(["?"] * len(unique_element_ids))
         cursor.execute(
             f"""
-            SELECT me.element_id, m.date_time,
+            SELECT me.element_id,
+                   {"COALESCE(NULLIF(me.work_date, ''), m.date_time)" if has_work_date else "m.date_time"} AS effective_element_date,
                    {"m.maintenance_type" if has_maintenance_type else "NULL"} AS maintenance_type,
                    m.id
             FROM maintenance_elements me
             JOIN maintenance m ON me.maintenance_id = m.id
             WHERE me.element_id IN ({placeholders})
-            ORDER BY me.element_id ASC, m.date_time DESC, m.id DESC
+            ORDER BY me.element_id ASC, effective_element_date DESC, m.id DESC
             """,
             unique_element_ids,
         )
@@ -470,6 +473,138 @@ def _safe_console_write(text, *, use_stderr=False):
         stream.flush()
     except Exception:
         pass
+
+
+def _extract_coordinates_and_map_link(location_value):
+    raw_text = str(location_value or "").strip()
+    if not raw_text:
+        return "", ""
+
+    def _normalize_pair(lat_text, lon_text):
+        try:
+            lat = float(str(lat_text).strip())
+            lon = float(str(lon_text).strip())
+        except Exception:
+            return "", ""
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return "", ""
+
+        def _fmt(num):
+            return f"{num:.6f}".rstrip("0").rstrip(".")
+
+        return f"{_fmt(lat)}, {_fmt(lon)}", f"{lat:.6f},{lon:.6f}"
+
+    def _find_pair(text):
+        if not text:
+            return "", ""
+        match = re.search(
+            r"@?\s*([-+]?\d{1,2}(?:\.\d+)?)\s*,\s*([-+]?\d{1,3}(?:\.\d+)?)",
+            str(text),
+        )
+        if not match:
+            return "", ""
+        return _normalize_pair(match.group(1), match.group(2))
+
+    parsed = urlparse(raw_text)
+    if parsed.scheme and parsed.netloc:
+        coords_label, coords_query = _find_pair(unquote(parsed.path or ""))
+        if not coords_label:
+            query_data = parse_qs(parsed.query or "")
+            for key in ("q", "query", "ll", "destination", "daddr"):
+                for value in query_data.get(key, []) or []:
+                    coords_label, coords_query = _find_pair(unquote(value))
+                    if coords_label:
+                        break
+                if coords_label:
+                    break
+        if not coords_label:
+            coords_label, coords_query = _find_pair(unquote(raw_text))
+        if not coords_label:
+            return "", raw_text
+        return coords_label, raw_text
+
+    coords_label, coords_query = _find_pair(raw_text)
+    if not coords_label:
+        return "", ""
+    maps_url = "https://www.google.com/maps/search/?api=1&query=" + quote(
+        coords_query, safe=","
+    )
+    return coords_label, maps_url
+
+
+def _model_category_label_for_element_type(
+    element_type, elem_breaker_yt, elem_breaker_mt
+):
+    normalized_type = str(element_type or "").strip()
+    lowered_type = normalized_type.casefold()
+    if normalized_type == elem_breaker_yt:
+        return "Διακόπτες ΥΤ"
+    if normalized_type == elem_breaker_mt:
+        return "Διακόπτες ΜΤ"
+    if "μετασχηματιστ" in lowered_type or "transformer" in lowered_type:
+        return "Μετασχηματιστές"
+    return "Λοιπά Στοιχεία"
+
+
+def _build_models_summary_lines(model_summary_by_category):
+    if not model_summary_by_category:
+        return ["  - Δεν βρέθηκαν καταχωρημένα μοντέλα."]
+
+    section_lines = []
+    category_order = [
+        "Μετασχηματιστές",
+        "Διακόπτες ΥΤ",
+        "Διακόπτες ΜΤ",
+        "Λοιπά Στοιχεία",
+    ]
+
+    present_categories = []
+    for category in category_order:
+        if category in model_summary_by_category:
+            present_categories.append(category)
+    for category in sorted(model_summary_by_category.keys()):
+        if category not in present_categories:
+            present_categories.append(category)
+
+    for category in present_categories:
+        model_counts = model_summary_by_category.get(category) or {}
+        if not model_counts:
+            continue
+        total_elements = int(sum(int(v or 0) for v in model_counts.values()))
+        distinct_models = len(model_counts)
+        section_lines.append(
+            f"  - {category}: {distinct_models} μοντέλα / {total_elements} στοιχεία"
+        )
+
+        model_entries = list(model_counts.items())
+        model_entries.sort(
+            key=lambda item: (
+                1 if str(item[0] or "").strip() == "Χωρίς Μοντέλο" else 0,
+                -int(item[1] or 0),
+                str(item[0] or "").casefold(),
+            )
+        )
+        for model_name, count in model_entries:
+            section_lines.append(
+                f"      - {str(model_name or '-').strip() or '-'}: {int(count or 0)}"
+            )
+
+    return section_lines or ["  - Δεν βρέθηκαν καταχωρημένα μοντέλα."]
+
+
+def _hide_windows_console_window():
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if not hwnd:
+            return False
+        ctypes.windll.user32.ShowWindow(hwnd, 0)
+        return True
+    except Exception:
+        return False
 
 
 # Lazy-evaluated strings (called at runtime, not import time)
@@ -1742,6 +1877,7 @@ class SubstationApp(App):
         APP_LOGGER.info("SubstationApp initialized successfully")
 
     def _open_launch_screen_after_login(self, *args, **kwargs):
+        self._schedule_console_hide_after_startup()
         screen_name = self._launch_screen_name
         payload = self._launch_screen_payload or {}
         if not screen_name:
@@ -2695,6 +2831,22 @@ class SubstationApp(App):
         Clock.schedule_once(self._finish_build, 0)
         APP_LOGGER.info("Scheduled deferred finish_build")
         return self.root_layout
+
+    def _schedule_console_hide_after_startup(self, delay_seconds=1.0):
+        if getattr(self, "_console_hide_scheduled", False):
+            return
+        self._console_hide_scheduled = True
+
+        def _hide_console(*_args):
+            try:
+                _hide_windows_console_window()
+            except Exception:
+                pass
+
+        try:
+            Clock.schedule_once(_hide_console, max(0.0, float(delay_seconds)))
+        except Exception:
+            _hide_console()
 
     def _on_window_focus_change(self, _window, focused):
         """Refresh sync state when returning from child windows/external edits."""
@@ -6092,6 +6244,28 @@ class SubstationApp(App):
         if not normalized_title:
             return base_name
         return normalized_title
+
+    def _default_element_work_date(
+        self,
+        *,
+        maintenance_id,
+        element_id,
+        existing_elements_data,
+        prefill_data,
+        maintenance_datetime_text,
+    ):
+        existing_payload = (existing_elements_data or {}).get(element_id) or {}
+        existing_work_date = str(existing_payload.get("work_date") or "").strip()[:10]
+        if existing_work_date:
+            return existing_work_date
+        if maintenance_id:
+            return datetime.now().strftime("%Y-%m-%d")
+        prefill_work_date = str((prefill_data or {}).get("date_time") or "").strip()[
+            :10
+        ]
+        if prefill_work_date:
+            return prefill_work_date
+        return str(maintenance_datetime_text or "").strip()[:10]
 
     def _extract_maintenance_title_text(
         self, substation_name, date_time_str, stored_name=None, workflow_state=None
@@ -11470,6 +11644,194 @@ class SubstationApp(App):
                 f"Σφάλμα κατά την εξαγωγή PDF:\n{exc}",
             )
 
+    def _export_all_substations_coordinates_pdf(self):
+        from datetime import datetime
+        import os
+        import subprocess
+        import sys
+        from popups import show_message_popup
+        from pdf_reports import MaintenanceReportGenerator
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
+
+        c = self.conn.cursor()
+        c.execute("SELECT name, location FROM substations ORDER BY name")
+        rows = c.fetchall() or []
+        if not rows:
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                S["MESSAGES"].get("NO_SUBSTATIONS_FOUND", "Δεν βρέθηκαν υποσταθμοί."),
+            )
+            return
+
+        try:
+            pdf_gen = MaintenanceReportGenerator(self.conn)
+            greek_font = getattr(pdf_gen, "greek_font", "Helvetica")
+
+            def _nfc(text):
+                if text is None or text == "":
+                    return "-"
+                return pdf_gen.normalize_text(str(text))
+
+            shared_root = resolve_shared_root(getattr(self, "db_path", None))
+            reports_dir = os.path.join(
+                shared_root, "_EXPORTS", "substation_coordinates"
+            )
+            os.makedirs(reports_dir, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_path = os.path.join(
+                reports_dir, f"SubstationCoordinates_{timestamp}.pdf"
+            )
+
+            doc = SimpleDocTemplate(
+                output_path,
+                pagesize=A4,
+                leftMargin=12 * mm,
+                rightMargin=12 * mm,
+                topMargin=12 * mm,
+                bottomMargin=12 * mm,
+            )
+            styles = getSampleStyleSheet()
+            story = []
+
+            title_style = ParagraphStyle(
+                "SubstationCoordsTitle",
+                parent=styles["Heading1"],
+                fontName=greek_font,
+                fontSize=16,
+                leading=19,
+                alignment=1,
+                spaceAfter=8,
+            )
+            info_style = ParagraphStyle(
+                "SubstationCoordsInfo",
+                parent=styles["Normal"],
+                fontName=greek_font,
+                fontSize=9,
+                leading=11,
+                alignment=0,
+                spaceAfter=10,
+            )
+            header_cell_style = ParagraphStyle(
+                "SubstationCoordsHeaderCell",
+                parent=styles["Normal"],
+                fontName=greek_font,
+                fontSize=9,
+                leading=11,
+                alignment=0,
+            )
+            body_cell_style = ParagraphStyle(
+                "SubstationCoordsBodyCell",
+                parent=styles["Normal"],
+                fontName=greek_font,
+                fontSize=8,
+                leading=10,
+                alignment=0,
+            )
+
+            story.append(
+                Paragraph(_nfc("Συντεταγμένες Υποσταθμών (Google Maps)"), title_style)
+            )
+            story.append(Paragraph(_nfc(f"Σύνολο υποσταθμών: {len(rows)}"), info_style))
+            story.append(Spacer(1, 3 * mm))
+
+            table_data = [
+                [
+                    Paragraph(_nfc("#"), header_cell_style),
+                    Paragraph(_nfc("Υποσταθμός"), header_cell_style),
+                    Paragraph(_nfc("Συντεταγμένες"), header_cell_style),
+                    Paragraph(_nfc("Google Maps"), header_cell_style),
+                ]
+            ]
+
+            for idx, (sub_name, location) in enumerate(rows, 1):
+                coords_text, maps_link = _extract_coordinates_and_map_link(location)
+                if maps_link:
+                    link_label = _nfc(
+                        S["MESSAGES"].get("GOOGLE_MAPS_LINK", "Google Maps Link")
+                    )
+                    safe_href = (
+                        str(maps_link)
+                        .replace("&", "&amp;")
+                        .replace('"', "&quot;")
+                        .replace("<", "&lt;")
+                        .replace(">", "&gt;")
+                    )
+                    link_value = Paragraph(
+                        f'<link href="{safe_href}" color="blue"><u>{link_label}</u></link>',
+                        body_cell_style,
+                    )
+                else:
+                    link_value = Paragraph(_nfc("-"), body_cell_style)
+
+                table_data.append(
+                    [
+                        Paragraph(_nfc(str(idx)), body_cell_style),
+                        Paragraph(_nfc(sub_name), body_cell_style),
+                        Paragraph(_nfc(coords_text or "-"), body_cell_style),
+                        link_value,
+                    ]
+                )
+
+            col_widths = [
+                doc.width * 0.06,
+                doc.width * 0.30,
+                doc.width * 0.27,
+                doc.width * 0.37,
+            ]
+            table = Table(table_data, colWidths=col_widths, repeatRows=1)
+            table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
+                        ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+                        ("GRID", (0, 0), (-1, -1), 0.8, colors.black),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ("FONTNAME", (0, 0), (-1, 0), greek_font),
+                        ("FONTNAME", (0, 1), (-1, -1), greek_font),
+                    ]
+                )
+            )
+            story.append(table)
+            doc.build(story)
+
+            open_error = None
+            try:
+                if sys.platform == "win32":
+                    os.startfile(output_path)
+                elif sys.platform == "darwin":
+                    subprocess.call(["open", output_path])
+                else:
+                    subprocess.call(["xdg-open", output_path])
+            except Exception as exc:
+                open_error = str(exc)
+
+            success_message = f"Το PDF αποθηκεύτηκε στο:\n{output_path}"
+            if open_error:
+                success_message += f"\n\nΑποτυχία ανοίγματος PDF:\n{open_error}"
+            show_message_popup(
+                S["TITLES"].get("SUCCESS", "Επιτυχία"),
+                success_message,
+            )
+        except Exception as exc:
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                f"Σφάλμα κατά την εξαγωγή PDF:\n{exc}",
+            )
+
     def _display_substations(
         self,
         filter_name=None,
@@ -11621,6 +11983,15 @@ class SubstationApp(App):
                 )
             )
             dga_tools_layout.add_widget(dga_out_of_limits_btn)
+            export_coords_btn = Button(
+                text=S["MESSAGES"].get(
+                    "SUBSTATIONS_COORDS_PDF_BTN", "PDF συντεταγμένων (όλοι οι Υ/Σ)"
+                )
+            )
+            export_coords_btn.bind(
+                on_press=lambda _x: self._export_all_substations_coordinates_pdf()
+            )
+            dga_tools_layout.add_widget(export_coords_btn)
             main_layout.add_widget(dga_tools_layout)
 
         # Create scrollable grid for records
@@ -14873,7 +15244,7 @@ class SubstationApp(App):
                     pass
 
     def _export_pending_changes(self, show_popup=False):
-        """Export all pending changes to JSONL file in sync inbox."""
+        """Export pending changes to a per-user daily JSONL file in sync inbox."""
         try:
             if not hasattr(self, "_pending_changes") or not self._pending_changes:
                 return None
@@ -14896,12 +15267,13 @@ class SubstationApp(App):
                 c for c in username if c.isalnum() or c in (" ", "_")
             ).replace(" ", "_")
 
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"desktop_{timestamp}_{username}.jsonl"
+            daily_stamp = datetime.now().strftime("%Y%m%d")
+            filename = f"desktop_{daily_stamp}_{username}.jsonl"
             filepath = os.path.join(inbox_pending, filename)
             origin_device_id = get_sync_device_id()
 
-            with open(filepath, "w", encoding="utf-8") as f:
+            write_mode = "a" if os.path.isfile(filepath) else "w"
+            with open(filepath, write_mode, encoding="utf-8") as f:
                 for change in self._pending_changes:
                     payload = dict(change)
                     payload["origin_device_id"] = origin_device_id
@@ -17451,10 +17823,13 @@ class SubstationApp(App):
             barrels = int(summary.get("rounded_barrels") or 0)
             return f"{_format_numeric(oil_liters, 1)} L / {barrels} βαρέλια"
 
-        def _build_category_summary(label, total, category_counts, oil_liters, sf6_kg):
+        def _build_category_summary(
+            label, total, category_counts, oil_liters, sf6_kg, indent_level=1
+        ):
             if total <= 0:
                 return ""
-            pieces = [f"  - {label}: {total}"]
+            indent = "  " * max(1, int(indent_level or 1))
+            pieces = [f"{indent}- [b]{label}[/b]: {total}"]
             category_parts = []
             for category in ["SF6", "Ελαίου", "Πτωχού Ελαίου", "Κενού"]:
                 count = int(category_counts.get(category, 0) or 0)
@@ -17507,6 +17882,7 @@ class SubstationApp(App):
                 "hv_transformer_details": [],
             }
         )
+        model_summary_by_category = defaultdict(lambda: defaultdict(int))
         missing_oil_model_values = []
         missing_sf6_model_values = []
 
@@ -17537,6 +17913,13 @@ class SubstationApp(App):
                 f"{element_name_text} (ID: {element_id}, Πύλη: {gate_key}, "
                 f"Μοντέλο: {model_name_text})"
             )
+            model_category = _model_category_label_for_element_type(
+                normalized_type, self.ELEM_BREAKER_YT, self.ELEM_BREAKER_MT
+            )
+            model_bucket_name = (
+                model_name_text if model_name_text not in {"", "-"} else "Χωρίς Μοντέλο"
+            )
+            model_summary_by_category[model_category][model_bucket_name] += 1
 
             if normalized_type == self.ELEM_BREAKER_YT:
                 hv_total += 1
@@ -17629,7 +18012,7 @@ class SubstationApp(App):
             )
         if transformer_total > 0:
             total_lines.append(
-                f"  - Μετασχηματιστές: {transformer_total}"
+                f"  - [b]Μετασχηματιστές[/b]: {transformer_total}"
                 + (
                     f" - λάδι: {_format_oil_summary(transformer_oil_liters)}"
                     if transformer_oil_liters > 0
@@ -17656,7 +18039,7 @@ class SubstationApp(App):
                 continue
             gate_lines.append(f"  - {gate_name}:")
             for detail in hv_transformer_details:
-                gate_lines.append(f"      - {detail}")
+                gate_lines.append(f"    - {detail}")
             if gate_mv_total > 0:
                 gate_lines.append(
                     _build_category_summary(
@@ -17665,6 +18048,7 @@ class SubstationApp(App):
                         gate_bucket["category_counts"],
                         float(gate_bucket.get("oil_liters") or 0.0),
                         float(gate_bucket.get("sf6_kg") or 0.0),
+                        indent_level=2,
                     )
                 )
 
@@ -17676,6 +18060,8 @@ class SubstationApp(App):
         summary_lines.extend(
             total_lines or ["  - Δεν βρέθηκαν στοιχεία για αυτόν τον υποσταθμό."]
         )
+        summary_lines.extend(["", "Μοντέλα ανά κατηγορία:"])
+        summary_lines.extend(_build_models_summary_lines(model_summary_by_category))
         summary_lines.extend(["", "Ανά πύλη:"])
         summary_lines.extend(
             gate_lines or ["  - Δεν υπάρχουν καταχωρημένες πύλες με ενεργά στοιχεία."]
@@ -20322,23 +20708,12 @@ class SubstationApp(App):
             previous_pid = getattr(
                 responsible_spinner, "_last_selected_responsible_pid", None
             )
-            for pid, cb in crew_checks.items():
-                if pid in inactive_locked_crew_ids:
-                    cb.active = True
-                    cb.disabled = True
-                    continue
-
-                is_selected = pid == sel_pid
-                was_previous = (
-                    previous_pid is not None
-                    and pid == previous_pid
-                    and previous_pid != sel_pid
-                )
-                cb.active = bool(is_selected)
-                cb.disabled = bool(is_selected)
-                if was_previous:
-                    cb.active = False
-                    cb.disabled = False
+            self._apply_responsible_selection_to_crew_checks(
+                crew_checks,
+                inactive_locked_crew_ids=inactive_locked_crew_ids,
+                selected_responsible_pid=sel_pid,
+                previous_responsible_pid=previous_pid,
+            )
 
             responsible_spinner._last_selected_responsible_pid = sel_pid
 
@@ -21516,27 +21891,42 @@ class SubstationApp(App):
                 return
 
             element_ids = [elem[0] for elem in elements]
-            last_ops_map = {}
             sf6_multiple_valves_by_element = _fetch_sf6_multiple_valves_by_element(
                 c, element_ids
             )
-            if element_ids:
-                placeholders = ",".join(["?"] * len(element_ids))
-                c.execute(
-                    f"""
-                    SELECT me.element_id, me.operations_count, m.date_time
-                    FROM maintenance_elements me
-                    JOIN maintenance m ON me.maintenance_id = m.id
-                    WHERE me.element_id IN ({placeholders})
-                    ORDER BY m.date_time DESC
-                """,
-                    element_ids,
-                )
-                for elem_id, ops_count_val, _date_time in c.fetchall():
-                    if ops_count_val is None:
-                        continue
-                    if elem_id not in last_ops_map:
-                        last_ops_map[elem_id] = ops_count_val
+            current_maintenance_datetime = ""
+            if maintenance_id:
+                try:
+                    current_maintenance_datetime = (datetime_input.text or "").strip()
+                except Exception:
+                    current_maintenance_datetime = ""
+                if not current_maintenance_datetime and maintenance_record:
+                    current_maintenance_datetime = str(
+                        maintenance_record[2] or ""
+                    ).strip()
+            previous_measurements_map = self._get_previous_measurement_snapshot_map(
+                c,
+                element_ids,
+                current_maintenance_id=maintenance_id,
+                current_maintenance_datetime=current_maintenance_datetime,
+            )
+            previous_ops_map = self._get_previous_operations_count_map(
+                c,
+                element_ids,
+                current_maintenance_id=maintenance_id,
+                current_maintenance_datetime=current_maintenance_datetime,
+                include_date=True,
+            )
+            last_ops_map = {
+                elem_id: values.get("operations_count")
+                for elem_id, values in previous_ops_map.items()
+                if isinstance(values, dict)
+            }
+            last_ops_date_map = {
+                elem_id: values.get("date_time")
+                for elem_id, values in previous_ops_map.items()
+                if isinstance(values, dict)
+            }
 
             # Define sort priority for element types
             def get_element_priority(elem):
@@ -21971,6 +22361,10 @@ class SubstationApp(App):
                             if last_ops_map.get(elem_id) is not None
                             else operations_count
                         ),
+                        "last_operations_date": last_ops_date_map.get(elem_id),
+                        "previous_measurement_snapshot": previous_measurements_map.get(
+                            elem_id
+                        ),
                     }
 
                     def build_details_for(eid):
@@ -21990,6 +22384,17 @@ class SubstationApp(App):
                         _model_name = meta.get("model_name")
                         is_breaker = meta.get("is_breaker")
                         _operations_count = meta.get("operations_count")
+                        previous_measurement_snapshot = meta.get(
+                            "previous_measurement_snapshot"
+                        )
+                        previous_measurement_date = self._format_maintenance_date(
+                            (previous_measurement_snapshot or {}).get("date_time")
+                        )
+                        previous_measurement_lookup = (
+                            self._build_previous_measurement_lookup(
+                                previous_measurement_snapshot
+                            )
+                        )
                         has_measurement_form = bool(
                             is_breaker or self._is_transformer(elem_type)
                         )
@@ -22036,14 +22441,12 @@ class SubstationApp(App):
                         )
                         element_work_date = TextInput(
                             hint_text="YYYY-MM-DD",
-                            text=(
-                                str(
-                                    (existing_elements_data.get(eid) or {}).get(
-                                        "work_date"
-                                    )
-                                    or str(prefill_data.get("date_time") or "")[:10]
-                                    or str(_get_maintenance_datetime_value() or "")[:10]
-                                )
+                            text=self._default_element_work_date(
+                                maintenance_id=maintenance_id,
+                                element_id=eid,
+                                existing_elements_data=existing_elements_data,
+                                prefill_data=prefill_data,
+                                maintenance_datetime_text=_get_maintenance_datetime_value(),
                             ),
                             size_hint_x=0.45,
                             multiline=False,
@@ -22107,9 +22510,11 @@ class SubstationApp(App):
                         # High-voltage oil-specific layout (only for ΥΤ & Ελαίου)
                         if is_hv_oil:
                             last_operations_count = meta.get("last_operations_count")
+                            last_operations_date = meta.get("last_operations_date")
                             ops_header, ops_layout_custom, ops_count_input = (
                                 self._build_breaker_operations_count_section(
-                                    last_operations_count
+                                    last_operations_count,
+                                    last_operations_date,
                                 )
                             )
                             details_container.add_widget(ops_header)
@@ -22300,9 +22705,11 @@ class SubstationApp(App):
                         # High-voltage SF6-specific layout (only for ΥΤ & SF6)
                         elif is_hv_sf6:
                             last_operations_count = meta.get("last_operations_count")
+                            last_operations_date = meta.get("last_operations_date")
                             ops_header, ops_layout_sf6, ops_count_input = (
                                 self._build_breaker_operations_count_section(
-                                    last_operations_count
+                                    last_operations_count,
+                                    last_operations_date,
                                 )
                             )
                             details_container.add_widget(ops_header)
@@ -22785,9 +23192,11 @@ class SubstationApp(App):
                         elif is_breaker:
                             # Legacy breaker measurement UI (MV and other categories)
                             last_operations_count = meta.get("last_operations_count")
+                            last_operations_date = meta.get("last_operations_date")
                             ops_header, ops_layout_legacy, ops_count_input = (
                                 self._build_breaker_operations_count_section(
-                                    last_operations_count
+                                    last_operations_count,
+                                    last_operations_date,
                                 )
                             )
                             details_container.add_widget(ops_header)
@@ -22853,9 +23262,21 @@ class SubstationApp(App):
                                 text="GΩ", values=["MΩ", "GΩ", "TΩ"], size_hint_x=0.15
                             )
                             closed_fa_layout.add_widget(ins_closed_fa_unit)
-                            closed_fa_layout.add_widget(
-                                Label(text="", size_hint_x=0.35)
+                            closed_fa_prev_label = Label(
+                                text=self._format_previous_measurement_label(
+                                    previous_measurement_lookup,
+                                    "ins_closed_fa",
+                                    date_text=previous_measurement_date,
+                                    unit_key="ins_closed_fa_unit",
+                                ),
+                                size_hint_x=0.35,
+                                halign="left",
+                                valign="middle",
                             )
+                            closed_fa_prev_label.bind(
+                                size=lambda inst, val: setattr(inst, "text_size", val),
+                            )
+                            closed_fa_layout.add_widget(closed_fa_prev_label)
                             details_container.add_widget(closed_fa_layout)
 
                             closed_fb_layout = BoxLayout(
@@ -22879,9 +23300,21 @@ class SubstationApp(App):
                                 text="GΩ", values=["MΩ", "GΩ", "TΩ"], size_hint_x=0.15
                             )
                             closed_fb_layout.add_widget(ins_closed_fb_unit)
-                            closed_fb_layout.add_widget(
-                                Label(text="", size_hint_x=0.35)
+                            closed_fb_prev_label = Label(
+                                text=self._format_previous_measurement_label(
+                                    previous_measurement_lookup,
+                                    "ins_closed_fb",
+                                    date_text=previous_measurement_date,
+                                    unit_key="ins_closed_fb_unit",
+                                ),
+                                size_hint_x=0.35,
+                                halign="left",
+                                valign="middle",
                             )
+                            closed_fb_prev_label.bind(
+                                size=lambda inst, val: setattr(inst, "text_size", val),
+                            )
+                            closed_fb_layout.add_widget(closed_fb_prev_label)
                             details_container.add_widget(closed_fb_layout)
 
                             closed_fc_layout = BoxLayout(
@@ -22905,9 +23338,21 @@ class SubstationApp(App):
                                 text="GΩ", values=["MΩ", "GΩ", "TΩ"], size_hint_x=0.15
                             )
                             closed_fc_layout.add_widget(ins_closed_fc_unit)
-                            closed_fc_layout.add_widget(
-                                Label(text="", size_hint_x=0.35)
+                            closed_fc_prev_label = Label(
+                                text=self._format_previous_measurement_label(
+                                    previous_measurement_lookup,
+                                    "ins_closed_fc",
+                                    date_text=previous_measurement_date,
+                                    unit_key="ins_closed_fc_unit",
+                                ),
+                                size_hint_x=0.35,
+                                halign="left",
+                                valign="middle",
                             )
+                            closed_fc_prev_label.bind(
+                                size=lambda inst, val: setattr(inst, "text_size", val),
+                            )
+                            closed_fc_layout.add_widget(closed_fc_prev_label)
                             details_container.add_widget(closed_fc_layout)
 
                             details_container.add_widget(
@@ -22942,7 +23387,21 @@ class SubstationApp(App):
                                 text="GΩ", values=["MΩ", "GΩ", "TΩ"], size_hint_x=0.15
                             )
                             open_fa_layout.add_widget(ins_open_fa_unit)
-                            open_fa_layout.add_widget(Label(text="", size_hint_x=0.35))
+                            open_fa_prev_label = Label(
+                                text=self._format_previous_measurement_label(
+                                    previous_measurement_lookup,
+                                    "ins_open_fa",
+                                    date_text=previous_measurement_date,
+                                    unit_key="ins_open_fa_unit",
+                                ),
+                                size_hint_x=0.35,
+                                halign="left",
+                                valign="middle",
+                            )
+                            open_fa_prev_label.bind(
+                                size=lambda inst, val: setattr(inst, "text_size", val),
+                            )
+                            open_fa_layout.add_widget(open_fa_prev_label)
                             details_container.add_widget(open_fa_layout)
 
                             open_fb_layout = BoxLayout(
@@ -22966,7 +23425,21 @@ class SubstationApp(App):
                                 text="GΩ", values=["MΩ", "GΩ", "TΩ"], size_hint_x=0.15
                             )
                             open_fb_layout.add_widget(ins_open_fb_unit)
-                            open_fb_layout.add_widget(Label(text="", size_hint_x=0.35))
+                            open_fb_prev_label = Label(
+                                text=self._format_previous_measurement_label(
+                                    previous_measurement_lookup,
+                                    "ins_open_fb",
+                                    date_text=previous_measurement_date,
+                                    unit_key="ins_open_fb_unit",
+                                ),
+                                size_hint_x=0.35,
+                                halign="left",
+                                valign="middle",
+                            )
+                            open_fb_prev_label.bind(
+                                size=lambda inst, val: setattr(inst, "text_size", val),
+                            )
+                            open_fb_layout.add_widget(open_fb_prev_label)
                             details_container.add_widget(open_fb_layout)
 
                             open_fc_layout = BoxLayout(
@@ -22990,7 +23463,21 @@ class SubstationApp(App):
                                 text="GΩ", values=["MΩ", "GΩ", "TΩ"], size_hint_x=0.15
                             )
                             open_fc_layout.add_widget(ins_open_fc_unit)
-                            open_fc_layout.add_widget(Label(text="", size_hint_x=0.35))
+                            open_fc_prev_label = Label(
+                                text=self._format_previous_measurement_label(
+                                    previous_measurement_lookup,
+                                    "ins_open_fc",
+                                    date_text=previous_measurement_date,
+                                    unit_key="ins_open_fc_unit",
+                                ),
+                                size_hint_x=0.35,
+                                halign="left",
+                                valign="middle",
+                            )
+                            open_fc_prev_label.bind(
+                                size=lambda inst, val: setattr(inst, "text_size", val),
+                            )
+                            open_fc_layout.add_widget(open_fc_prev_label)
                             details_container.add_widget(open_fc_layout)
 
                             for insulation_input, insulation_unit in (
@@ -23063,6 +23550,51 @@ class SubstationApp(App):
                             )
                             contact_layout.add_widget(cont_fc)
                             details_container.add_widget(contact_layout)
+                            prev_cont_fa = self._format_previous_measurement_label(
+                                previous_measurement_lookup,
+                                "cont_fa",
+                            )
+                            prev_cont_fb = self._format_previous_measurement_label(
+                                previous_measurement_lookup,
+                                "cont_fb",
+                            )
+                            prev_cont_fc = self._format_previous_measurement_label(
+                                previous_measurement_lookup,
+                                "cont_fc",
+                            )
+                            if prev_cont_fa or prev_cont_fb or prev_cont_fc:
+                                contact_prev_layout = BoxLayout(
+                                    size_hint_y=None, height=28, spacing=3
+                                )
+                                previous_title = "Προηγ.:"
+                                if previous_measurement_date:
+                                    previous_title = (
+                                        f"Προηγ. ({previous_measurement_date}):"
+                                    )
+                                contact_prev_layout.add_widget(
+                                    Label(
+                                        text=previous_title,
+                                        size_hint_x=0.15,
+                                    )
+                                )
+                                for prev_text in (
+                                    prev_cont_fa,
+                                    prev_cont_fb,
+                                    prev_cont_fc,
+                                ):
+                                    contact_prev_layout.add_widget(
+                                        Label(
+                                            text=(
+                                                prev_text.replace("Προηγ.: ", "")
+                                                if prev_text
+                                                else ""
+                                            ),
+                                            size_hint_x=0.25,
+                                            halign="left",
+                                            valign="middle",
+                                        )
+                                    )
+                                details_container.add_widget(contact_prev_layout)
 
                             # Add extra receiving-breaker measurements when either
                             # the element is a receiving breaker category OR the
@@ -25559,7 +26091,11 @@ class SubstationApp(App):
             reminded_substation_ids.add(substation_id)
         return shown
 
-    def _build_breaker_operations_count_row(self, last_operations_count=None):
+    def _build_breaker_operations_count_row(
+        self,
+        last_operations_count=None,
+        last_measurement_date=None,
+    ):
         row = BoxLayout(size_hint_y=None, height=30, spacing=6)
         row.add_widget(
             Label(
@@ -25585,11 +26121,19 @@ class SubstationApp(App):
             if last_operations_count is None or str(last_operations_count).strip() == ""
             else str(last_operations_count)
         )
-        last_value_label = Label(
-            text=(
+        formatted_last_measurement_date = self._format_maintenance_date(
+            last_measurement_date
+        )
+        last_value_label_text = (
+            f"{S['MESSAGES'].get('LAST_VALUE_LABEL', 'Τελευταία τιμή:')} {last_value}"
+        )
+        if last_value != "-" and formatted_last_measurement_date:
+            last_value_label_text = (
                 f"{S['MESSAGES'].get('LAST_VALUE_LABEL', 'Τελευταία τιμή:')} "
-                f"{last_value}"
-            ),
+                f"({formatted_last_measurement_date}): {last_value}"
+            )
+        last_value_label = Label(
+            text=last_value_label_text,
             size_hint_x=0.4,
             halign="left",
             valign="middle",
@@ -25600,7 +26144,11 @@ class SubstationApp(App):
         row.add_widget(last_value_label)
         return row, ops_count_input
 
-    def _build_breaker_operations_count_section(self, last_operations_count=None):
+    def _build_breaker_operations_count_section(
+        self,
+        last_operations_count=None,
+        last_measurement_date=None,
+    ):
         header = Label(
             text="ΜΕΤΡΗΤΗΣ ΧΕΙΡΙΣΜΩΝ",
             size_hint_y=None,
@@ -25608,9 +26156,338 @@ class SubstationApp(App):
             bold=True,
         )
         row, ops_count_input = self._build_breaker_operations_count_row(
-            last_operations_count
+            last_operations_count,
+            last_measurement_date,
         )
         return header, row, ops_count_input
+
+    def _get_previous_measurement_snapshot_map(
+        self,
+        cursor,
+        element_ids,
+        current_maintenance_id=None,
+        current_maintenance_datetime=None,
+    ):
+        if not element_ids:
+            return {}
+
+        placeholders = ",".join(["?"] * len(element_ids))
+        query = f"""
+            SELECT
+                me.element_id,
+                m.date_time,
+                m.id,
+                e.element_type,
+                e.breaker_category,
+                me.insulation_closed_fa_ground,
+                me.insulation_closed_fa_unit,
+                me.insulation_closed_fb_ground,
+                me.insulation_closed_fb_unit,
+                me.insulation_closed_fc_ground,
+                me.insulation_closed_fc_unit,
+                me.insulation_open_fa_fa,
+                me.insulation_open_fa_unit,
+                me.insulation_open_fb_fb,
+                me.insulation_open_fb_unit,
+                me.insulation_open_fc_fc,
+                me.insulation_open_fc_unit,
+                me.contact_resistance_fa_fa,
+                me.contact_resistance_fb_fb,
+                me.contact_resistance_fc_fc,
+                me.operations_count,
+                me.sf6_leakage_kg,
+                me.sf6_leak_methodology,
+                me.sf6_n2_fa,
+                me.h2o_fa,
+                me.so2_fa,
+                me.sf6_n2_fb,
+                me.h2o_fb,
+                me.so2_fb,
+                me.sf6_n2_fc,
+                me.h2o_fc,
+                me.so2_fc,
+                me.vidar_fa,
+                me.vidar_fb,
+                me.vidar_fc,
+                me.data_json
+            FROM maintenance_elements me
+            JOIN maintenance m ON me.maintenance_id = m.id
+            JOIN elements e ON e.id = me.element_id
+            WHERE me.element_id IN ({placeholders})
+        """
+        params = list(element_ids)
+
+        if current_maintenance_id:
+            normalized_current_dt = str(current_maintenance_datetime or "").strip()
+            if normalized_current_dt:
+                query += """
+                  AND (
+                        m.date_time < ?
+                        OR (m.date_time = ? AND m.id < ?)
+                  )
+                """
+                params.extend(
+                    [
+                        normalized_current_dt,
+                        normalized_current_dt,
+                        current_maintenance_id,
+                    ]
+                )
+            else:
+                query += " AND m.id <> ?"
+                params.append(current_maintenance_id)
+
+        query += " ORDER BY m.date_time DESC, m.id DESC"
+        cursor.execute(query, params)
+
+        snapshot_map = {}
+        for row in cursor.fetchall():
+            elem_id = row[0]
+            if elem_id in snapshot_map:
+                continue
+            snapshot_map[elem_id] = {
+                "date_time": row[1],
+                "maintenance_id": row[2],
+                "elem_type": row[3],
+                "breaker_category": row[4],
+                "ins_closed_fa": row[5],
+                "ins_closed_fa_unit": row[6],
+                "ins_closed_fb": row[7],
+                "ins_closed_fb_unit": row[8],
+                "ins_closed_fc": row[9],
+                "ins_closed_fc_unit": row[10],
+                "ins_open_fa": row[11],
+                "ins_open_fa_unit": row[12],
+                "ins_open_fb": row[13],
+                "ins_open_fb_unit": row[14],
+                "ins_open_fc": row[15],
+                "ins_open_fc_unit": row[16],
+                "cont_fa": row[17],
+                "cont_fb": row[18],
+                "cont_fc": row[19],
+                "ops_count": row[20],
+                "sf6_leakage_kg": row[21],
+                "sf6_leak_methodology": row[22],
+                "sf6_n2_fa": row[23],
+                "h2o_fa": row[24],
+                "so2_fa": row[25],
+                "sf6_n2_fb": row[26],
+                "h2o_fb": row[27],
+                "so2_fb": row[28],
+                "sf6_n2_fc": row[29],
+                "h2o_fc": row[30],
+                "so2_fc": row[31],
+                "vidar_fa": row[32],
+                "vidar_fb": row[33],
+                "vidar_fc": row[34],
+                "extra_measurements_json": row[35],
+            }
+        return snapshot_map
+
+    def _get_previous_operations_count_map(
+        self,
+        cursor,
+        element_ids,
+        current_maintenance_id=None,
+        current_maintenance_datetime=None,
+        include_date=False,
+    ):
+        if not element_ids:
+            return {}
+
+        placeholders = ",".join(["?"] * len(element_ids))
+        query = f"""
+            SELECT me.element_id, me.operations_count, m.date_time, m.id
+            FROM maintenance_elements me
+            JOIN maintenance m ON me.maintenance_id = m.id
+            WHERE me.element_id IN ({placeholders})
+              AND me.operations_count IS NOT NULL
+        """
+        params = list(element_ids)
+
+        if current_maintenance_id:
+            normalized_current_dt = str(current_maintenance_datetime or "").strip()
+            if normalized_current_dt:
+                query += """
+                  AND (
+                        m.date_time < ?
+                        OR (m.date_time = ? AND m.id < ?)
+                  )
+                """
+                params.extend(
+                    [
+                        normalized_current_dt,
+                        normalized_current_dt,
+                        current_maintenance_id,
+                    ]
+                )
+            else:
+                query += " AND m.id <> ?"
+                params.append(current_maintenance_id)
+
+        query += " ORDER BY m.date_time DESC, m.id DESC"
+        cursor.execute(query, params)
+
+        last_ops_map = {}
+        for elem_id, ops_count_val, _date_time, _maintenance_id in cursor.fetchall():
+            if elem_id not in last_ops_map:
+                if include_date:
+                    last_ops_map[elem_id] = {
+                        "operations_count": ops_count_val,
+                        "date_time": _date_time,
+                        "maintenance_id": _maintenance_id,
+                    }
+                else:
+                    last_ops_map[elem_id] = ops_count_val
+        return last_ops_map
+
+    def _build_previous_measurement_summary(self, snapshot):
+        if not isinstance(snapshot, dict) or not snapshot:
+            return "", ""
+
+        summary_text = self._build_maintenance_element_measurement_summary(
+            elem_type=snapshot.get("elem_type"),
+            breaker_category=snapshot.get("breaker_category"),
+            ins_closed_fa=snapshot.get("ins_closed_fa"),
+            ins_closed_fa_unit=snapshot.get("ins_closed_fa_unit"),
+            ins_closed_fb=snapshot.get("ins_closed_fb"),
+            ins_closed_fb_unit=snapshot.get("ins_closed_fb_unit"),
+            ins_closed_fc=snapshot.get("ins_closed_fc"),
+            ins_closed_fc_unit=snapshot.get("ins_closed_fc_unit"),
+            ins_open_fa=snapshot.get("ins_open_fa"),
+            ins_open_fa_unit=snapshot.get("ins_open_fa_unit"),
+            ins_open_fb=snapshot.get("ins_open_fb"),
+            ins_open_fb_unit=snapshot.get("ins_open_fb_unit"),
+            ins_open_fc=snapshot.get("ins_open_fc"),
+            ins_open_fc_unit=snapshot.get("ins_open_fc_unit"),
+            cont_fa=snapshot.get("cont_fa"),
+            cont_fb=snapshot.get("cont_fb"),
+            cont_fc=snapshot.get("cont_fc"),
+            ops_count=snapshot.get("ops_count"),
+            sf6_leakage_kg=snapshot.get("sf6_leakage_kg"),
+            sf6_leak_methodology=snapshot.get("sf6_leak_methodology"),
+            sf6_n2_fa=snapshot.get("sf6_n2_fa"),
+            h2o_fa=snapshot.get("h2o_fa"),
+            so2_fa=snapshot.get("so2_fa"),
+            sf6_n2_fb=snapshot.get("sf6_n2_fb"),
+            h2o_fb=snapshot.get("h2o_fb"),
+            so2_fb=snapshot.get("so2_fb"),
+            sf6_n2_fc=snapshot.get("sf6_n2_fc"),
+            h2o_fc=snapshot.get("h2o_fc"),
+            so2_fc=snapshot.get("so2_fc"),
+            vidar_fa=snapshot.get("vidar_fa"),
+            vidar_fb=snapshot.get("vidar_fb"),
+            vidar_fc=snapshot.get("vidar_fc"),
+            extra_measurements_json=snapshot.get("extra_measurements_json"),
+        )
+        if not str(summary_text or "").strip():
+            return "", ""
+
+        return self._format_maintenance_date(snapshot.get("date_time")), summary_text
+
+    def _build_previous_measurement_lookup(self, snapshot):
+        if not isinstance(snapshot, dict) or not snapshot:
+            return {}
+
+        lookup = {}
+        for key, value in snapshot.items():
+            if key in {"date_time", "maintenance_id", "extra_measurements_json"}:
+                continue
+            lookup[key] = value
+
+        extra_measurements_json = snapshot.get("extra_measurements_json")
+        if extra_measurements_json:
+            try:
+                decoded_data = json.loads(extra_measurements_json)
+                extra_measurements, _ = self._decode_saved_measurement_payload(
+                    decoded_data
+                )
+                normalized_extra = self._normalize_form_measurement_payload(
+                    extra_measurements
+                )
+                if isinstance(normalized_extra, dict):
+                    lookup.update(normalized_extra)
+            except Exception:
+                pass
+        return lookup
+
+    def _format_previous_measurement_label(
+        self,
+        lookup,
+        key,
+        *,
+        date_text="",
+        unit_key=None,
+        unit_value=None,
+        fallback_keys=None,
+    ):
+        if not isinstance(lookup, dict):
+            return ""
+
+        candidate_keys = [key]
+        if isinstance(fallback_keys, (list, tuple)):
+            candidate_keys.extend(fallback_keys)
+
+        value = None
+        found = False
+        for candidate in candidate_keys:
+            candidate_value = lookup.get(candidate)
+            if self._has_meaningful_measurement_value(candidate_value):
+                value = candidate_value
+                found = True
+                break
+        if not found:
+            return ""
+
+        if isinstance(value, bool):
+            value_text = "Ναι" if value else "Όχι"
+        else:
+            value_text = str(value).strip()
+
+        effective_unit = unit_value
+        if not self._has_meaningful_measurement_value(effective_unit) and unit_key:
+            effective_unit = lookup.get(unit_key)
+        if (
+            self._has_meaningful_measurement_value(effective_unit)
+            and not isinstance(value, bool)
+            and not isinstance(value, (dict, list, tuple))
+        ):
+            value_text = f"{value_text} {effective_unit}"
+
+        if date_text:
+            return f"Προηγ.: {value_text} ({date_text})"
+        return f"Προηγ.: {value_text}"
+
+    def _apply_responsible_selection_to_crew_checks(
+        self,
+        crew_checks,
+        *,
+        inactive_locked_crew_ids=None,
+        selected_responsible_pid=None,
+        previous_responsible_pid=None,
+    ):
+        inactive_locked_crew_ids = set(inactive_locked_crew_ids or [])
+        for pid, cb in (crew_checks or {}).items():
+            if pid in inactive_locked_crew_ids:
+                cb.active = True
+                cb.disabled = True
+                continue
+
+            if selected_responsible_pid is not None and pid == selected_responsible_pid:
+                cb.active = True
+                cb.disabled = True
+                continue
+
+            if (
+                previous_responsible_pid is not None
+                and previous_responsible_pid != selected_responsible_pid
+                and pid == previous_responsible_pid
+            ):
+                cb.active = False
+                cb.disabled = False
+                continue
+
+            cb.disabled = False
 
     def _create_measurement_label(
         self, text, *, size_hint_x=0.4, bold=False, halign="left"
@@ -28755,7 +29632,7 @@ class SubstationApp(App):
             c.execute(
                 f"""
                 SELECT me.maintenance_id, e.id, e.element_type, e.name, e.serial_number,
-                       me.element_comments, e.breaker_category, e.manufacturer,
+                       me.element_comments, me.work_date, e.breaker_category, e.manufacturer,
                        COALESCE(em.model_name, e.model, '-')
                 FROM maintenance_elements me
                 JOIN elements e ON me.element_id = e.id
@@ -28772,6 +29649,7 @@ class SubstationApp(App):
                 elem_name,
                 serial_num,
                 elem_comments,
+                work_date,
                 breaker_category,
                 manufacturer,
                 element_model_name,
@@ -28784,6 +29662,7 @@ class SubstationApp(App):
                             elem_name,
                             serial_num,
                             elem_comments,
+                            work_date,
                             breaker_category,
                             manufacturer,
                             element_model_name,
@@ -29966,6 +30845,7 @@ class SubstationApp(App):
                     elem_name,
                     serial_num,
                     elem_comments,
+                    work_date,
                     breaker_category,
                     manufacturer,
                     element_model_name,
@@ -29973,7 +30853,19 @@ class SubstationApp(App):
                     elem_row = BoxLayout(size_hint_y=None, height=40, spacing=5)
                     elem_row.bind(minimum_height=elem_row.setter("height"))
 
-                    elem_text = f"  • {elem_type}: {elem_name} (ID: {elem_id}, S/N: {serial_num or '-'}, Model: {element_model_name or '-'})"
+                    element_work_date = str(work_date or "").strip()[:10]
+                    if not element_work_date:
+                        element_work_date = str(date_time or "").strip()[:10]
+                    element_work_date = (
+                        self._format_maintenance_date(element_work_date)
+                        if element_work_date
+                        else "-"
+                    )
+
+                    elem_text = (
+                        f"  • {elem_type}: {elem_name} (Ημ. συντήρησης: {element_work_date}) "
+                        f"(ID: {elem_id}, S/N: {serial_num or '-'}, Model: {element_model_name or '-'})"
+                    )
 
                     elem_label = Label(
                         text=elem_text, size_hint_x=0.6, size_hint_y=None
@@ -33853,6 +34745,56 @@ class SubstationApp(App):
 
         return _f(self, maintenance_id, element_id, element_name)
 
+    def _run_company_pdf_with_loader(self, work_callback):
+        if not callable(work_callback):
+            return None
+
+        try:
+            from kivy.uix.popup import Popup
+            from kivy.uix.boxlayout import BoxLayout
+            from kivy.uix.label import Label
+        except Exception:
+            return work_callback()
+
+        try:
+            from kivy.clock import Clock
+        except Exception:
+            Clock = None
+
+        loader_popup = Popup(
+            title="Εταιρικό PDF",
+            size_hint=(0.5, 0.22),
+            auto_dismiss=False,
+        )
+        loader_layout = BoxLayout(orientation="vertical", padding=12, spacing=8)
+        loader_label = Label(
+            text="Δημιουργία εταιρικού PDF...\nΠαρακαλώ περιμένετε.",
+            halign="center",
+            valign="middle",
+        )
+        loader_label.bind(
+            size=lambda inst, val: setattr(inst, "text_size", (val[0], val[1]))
+        )
+        loader_layout.add_widget(loader_label)
+        loader_popup.content = loader_layout
+
+        def _execute(_dt=0):
+            try:
+                work_callback()
+            finally:
+                try:
+                    loader_popup.dismiss()
+                except Exception:
+                    pass
+
+        loader_popup.open()
+        if Clock is not None:
+            # Give Kivy one rendered frame so the loader is visibly shown
+            # before synchronous Word/PDF generation blocks the UI thread.
+            Clock.schedule_once(_execute, 0.08)
+            return None
+        return _execute()
+
     def generate_mv_oil_company_report(
         self,
         maintenance_id,
@@ -33861,7 +34803,9 @@ class SubstationApp(App):
     ):
         from reports import generate_mv_oil_company_report as _f
 
-        return _f(self, maintenance_id, element_id, element_name)
+        return self._run_company_pdf_with_loader(
+            lambda: _f(self, maintenance_id, element_id, element_name)
+        )
 
     def generate_mv_oil_company_reports_for_maintenance(
         self,
@@ -33879,7 +34823,9 @@ class SubstationApp(App):
     ):
         from reports import generate_mv_company_report as _f
 
-        return _f(self, maintenance_id, element_id, element_name)
+        return self._run_company_pdf_with_loader(
+            lambda: _f(self, maintenance_id, element_id, element_name)
+        )
 
     def generate_mv_company_reports_for_maintenance(
         self,
