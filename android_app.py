@@ -4637,42 +4637,58 @@ class SubstationAndroidApp(App):
 
         main_layout.add_widget(self.header_area)
 
+    def _get_app_version(self):
+        version = os.environ.get("APP_VERSION")
+        if version:
+            return version.strip()
+
+        version_path = os.path.join(os.path.dirname(__file__), "VERSION")
+        try:
+            if os.path.exists(version_path):
+                with open(version_path, "r", encoding="utf-8") as vf:
+                    return vf.read().strip() or "-"
+        except Exception:
+            return "-"
+
+        return "-"
+
     def _show_android_app_menu(self):
-        popup = Popup(title="Ρυθμίσεις", size_hint=(0.92, 0.6))
+        popup = Popup(title="Ρυθμίσεις", size_hint=(0.92, 0.68))
         layout = BoxLayout(orientation="vertical", padding=10, spacing=10)
-        layout.add_widget(
-            Label(
-                text=(
-                    "Η Android έκδοση χρησιμοποιεί μόνο τοπική βάση δεδομένων. "
-                    "Από εδώ μπορείτε να ορίσετε το τοπικό αρχείο και την πηγή OneDrive για ανανέωση."
-                )
+        app_version = self._get_app_version()
+
+        def _add_wrapped_menu_label(text):
+            lbl = Label(
+                text=text,
+                halign="left",
+                valign="middle",
+                size_hint_y=None,
             )
+            lbl.bind(
+                width=lambda instance, value: setattr(
+                    instance, "text_size", (max(value, 1), None)
+                ),
+                texture_size=lambda instance, value: setattr(
+                    instance, "height", max(24, value[1] + 8)
+                ),
+            )
+            layout.add_widget(lbl)
+            return lbl
+
+        _add_wrapped_menu_label(
+            "Η Android έκδοση χρησιμοποιεί μόνο τοπική βάση δεδομένων. "
+            "Από εδώ μπορείτε να ορίσετε το τοπικό αρχείο και την πηγή OneDrive για ανανέωση."
         )
+        _add_wrapped_menu_label(f"Έκδοση εφαρμογής: {app_version}")
         current_db = (
             getattr(self, "local_db_path", None) or self._get_saved_db_path() or "-"
         )
-        path_label = Label(
-            text=f"Τρέχουσα βάση: {current_db}",
-            halign="left",
-            valign="middle",
-            shorten=True,
-            shorten_from="left",
-        )
-        path_label.bind(size=path_label.setter("text_size"))
-        layout.add_widget(path_label)
+        _add_wrapped_menu_label(f"Τρέχουσα βάση: {current_db}")
 
         onedrive_source = self._get_onedrive_source_path() or "-"
-        source_label = Label(
-            text=f"Πηγή ανανέωσης OneDrive: {onedrive_source}",
-            halign="left",
-            valign="middle",
-            shorten=True,
-            shorten_from="left",
-        )
-        source_label.bind(size=source_label.setter("text_size"))
-        layout.add_widget(source_label)
+        _add_wrapped_menu_label(f"Πηγή ανανέωσης OneDrive: {onedrive_source}")
 
-        buttons = BoxLayout(size_hint_y=None, height=48, spacing=10)
+        buttons = BoxLayout(size_hint_y=None, height=96, spacing=10)
         select_db_btn = Button(
             text=S.get("MESSAGES", {}).get("LOCAL_DB_BUTTON", "Βάση Δεδομένων")
         )
@@ -4692,7 +4708,7 @@ class SubstationAndroidApp(App):
         buttons.add_widget(set_source_btn)
         layout.add_widget(buttons)
 
-        action_buttons = BoxLayout(size_hint_y=None, height=48, spacing=10)
+        action_buttons = BoxLayout(size_hint_y=None, height=96, spacing=10)
         close_btn = Button(text=S.get("BUTTONS", {}).get("CLOSE", "Κλείσιμο"))
         close_btn.bind(on_press=popup.dismiss)
         action_buttons.add_widget(close_btn)
@@ -7196,6 +7212,7 @@ class SubstationAndroidApp(App):
                         _sync_row_height()
                         Clock.schedule_once(_sync_row_height, 0)
 
+                        action_buttons = []
                         manual_link = (elem.get("onedrive_manual_link") or "").strip()
                         if not manual_link:
                             manual_pdf = (elem.get("manual_pdf") or "").strip()
@@ -7210,9 +7227,9 @@ class SubstationAndroidApp(App):
                                 "book",
                                 lambda x, link=manual_link: self._open_url(link),
                                 icon_color=(0.2, 0.7, 0.95, 1),
-                                size=(50, 50),
+                                size=(75, 75),
                             )
-                            elem_card.add_widget(manual_btn)
+                            action_buttons.append(manual_btn)
 
                         element_id = elem.get("id")
                         if self._has_element_maintenance_history(element_id):
@@ -7222,9 +7239,9 @@ class SubstationAndroidApp(App):
                                     self.show_element_maintenance_history(eid, ename)
                                 ),
                                 icon_color=(0.4, 0.6, 0.8, 1),
-                                size=(50, 50),
+                                size=(75, 75),
                             )
-                            elem_card.add_widget(history_btn)
+                            action_buttons.append(history_btn)
 
                         eye_btn = self._build_vector_icon_button(
                             "eye",
@@ -7232,9 +7249,9 @@ class SubstationAndroidApp(App):
                                 eid
                             ),
                             icon_color=(0.15, 0.55, 0.8, 1),
-                            size=(50, 50),
+                            size=(75, 75),
                         )
-                        elem_card.add_widget(eye_btn)
+                        action_buttons.append(eye_btn)
 
                         if (
                             elem.get("element_model_id")
@@ -7247,9 +7264,21 @@ class SubstationAndroidApp(App):
                                     self.show_element_model_usages(element_data)
                                 ),
                                 icon_color=(0.24, 0.55, 0.42, 1),
-                                size=(50, 50),
+                                size=(75, 75),
                             )
-                            elem_card.add_widget(model_usage_btn)
+                            action_buttons.append(model_usage_btn)
+
+                        if action_buttons:
+                            actions_panel = GridLayout(
+                                cols=2,
+                                size_hint=(None, 1),
+                                width=166,
+                                spacing=8,
+                                padding=[0, 0, 0, 0],
+                            )
+                            for action_button in action_buttons:
+                                actions_panel.add_widget(action_button)
+                            elem_card.add_widget(actions_panel)
 
                         left_tags = self._build_element_left_tags(
                             gate_name,
@@ -8455,7 +8484,7 @@ class SubstationAndroidApp(App):
                                 phase_layout.add_widget(value_input)
                                 unit_spinner = Spinner(
                                     text="GΩ",
-                                    values=["GΩ", "MΩ", "kΩ", "TΩ"],
+                                    values=["MΩ", "GΩ", "TΩ"],
                                     size_hint_x=0.25,
                                 )
                                 phase_layout.add_widget(unit_spinner)
@@ -8493,7 +8522,7 @@ class SubstationAndroidApp(App):
                                 phase_layout.add_widget(value_input)
                                 unit_spinner = Spinner(
                                     text="GΩ",
-                                    values=["GΩ", "MΩ", "kΩ", "TΩ"],
+                                    values=["MΩ", "GΩ", "TΩ"],
                                     size_hint_x=0.25,
                                 )
                                 phase_layout.add_widget(unit_spinner)
