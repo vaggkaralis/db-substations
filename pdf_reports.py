@@ -1940,7 +1940,7 @@ def generate_mv_sf6_company_report(
         model_manufacturer,
         model_name,
         sf6_multiple_valves_model,
-        element_operations_count,
+        _element_operations_count,
         _breaker_category,
     ) = header
 
@@ -2064,7 +2064,7 @@ def generate_mv_sf6_company_report(
     counter_source = (
         operations_count
         if operations_count is not None and str(operations_count).strip() != ""
-        else element_operations_count
+        else None
     )
     counter_text = value_text(counter_source)
 
@@ -2483,7 +2483,7 @@ def generate_mv_vacuum_company_report(
         gate,
         model_manufacturer,
         model_name,
-        element_operations_count,
+        _element_operations_count,
     ) = header
 
     cursor.execute(
@@ -2612,7 +2612,7 @@ def generate_mv_vacuum_company_report(
     counter_source = (
         operations_count
         if operations_count is not None and str(operations_count).strip() != ""
-        else element_operations_count
+        else None
     )
     counter_text = value_text(counter_source)
 
@@ -2992,7 +2992,7 @@ def generate_mv_oil_company_report(
         manufacture_year,
         model_manufacturer,
         model_name,
-        element_operations_count,
+        _element_operations_count,
         breaker_category,
     ) = header
 
@@ -3076,7 +3076,7 @@ def generate_mv_oil_company_report(
     counter_source = (
         operations_count
         if operations_count is not None and str(operations_count).strip() != ""
-        else element_operations_count
+        else None
     )
     counter_text = value_text(counter_source)
 
@@ -3280,7 +3280,7 @@ def generate_mv_oil_company_report(
     counter_source = (
         operations_count
         if operations_count is not None and str(operations_count).strip() != ""
-        else element_operations_count
+        else None
     )
     counter_text = value_text(counter_source)
 

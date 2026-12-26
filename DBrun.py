@@ -11837,6 +11837,753 @@ class SubstationApp(App):
                 f"Σφάλμα κατά την εξαγωγή PDF:\n{exc}",
             )
 
+    def _build_top_substations_failures_report_data(self, limit=15):
+        cursor = self.conn.cursor()
+        cursor.execute(
+            """
+            SELECT m.id, m.substation_id, s.name, m.date_time, m.name, m.maintenance_type,
+                   m.overall_comments, m.user_name
+            FROM maintenance m
+            JOIN substations s ON s.id = m.substation_id
+            ORDER BY m.date_time DESC, m.id DESC
+            """
+        )
+        maintenance_rows = cursor.fetchall() or []
+
+        fault_maintenance_rows = [
+            row for row in maintenance_rows if _is_fault_maintenance_type(row[5])
+        ]
+        if not fault_maintenance_rows:
+            return None
+
+        substation_counts = {}
+        substation_names = {}
+        for (
+            _maintenance_id,
+            substation_id,
+            substation_name,
+            _date_time,
+            _maintenance_name,
+            _maintenance_type,
+            _overall_comments,
+            _user_name,
+        ) in fault_maintenance_rows:
+            if substation_id is None:
+                continue
+            substation_counts[substation_id] = (
+                substation_counts.get(substation_id, 0) + 1
+            )
+            substation_names[substation_id] = substation_name or "-"
+
+        sorted_substations = sorted(
+            substation_counts.items(),
+            key=lambda item: (-item[1], str(substation_names.get(item[0], ""))),
+        )
+        top_substations = sorted_substations[: max(1, int(limit or 15))]
+        top_substation_ids = [sid for sid, _count in top_substations]
+        if not top_substation_ids:
+            return None
+
+        rank_by_substation_id = {
+            substation_id: idx + 1
+            for idx, (substation_id, _count) in enumerate(top_substations)
+        }
+
+        placeholders = ",".join(["?"] * len(top_substation_ids))
+        cursor.execute(
+            f"""
+            SELECT m.id, m.substation_id, s.name, m.date_time, m.name, m.maintenance_type,
+                   m.overall_comments, m.user_name, e.name, me.element_comments
+            FROM maintenance m
+            JOIN substations s ON s.id = m.substation_id
+            LEFT JOIN maintenance_elements me ON me.maintenance_id = m.id
+            LEFT JOIN elements e ON e.id = me.element_id
+            WHERE m.substation_id IN ({placeholders})
+            ORDER BY s.name ASC, m.date_time DESC, m.id DESC, e.name ASC
+            """,
+            top_substation_ids,
+        )
+        detail_rows = cursor.fetchall() or []
+
+        details = []
+        for (
+            maintenance_id,
+            substation_id,
+            substation_name,
+            date_time,
+            maintenance_name,
+            maintenance_type,
+            overall_comments,
+            user_name,
+            element_name,
+            element_comments,
+        ) in detail_rows:
+            if not _is_fault_maintenance_type(maintenance_type):
+                continue
+            description = (
+                str(element_comments).strip()
+                if element_comments and str(element_comments).strip()
+                else str(overall_comments).strip()
+                if overall_comments and str(overall_comments).strip()
+                else "-"
+            )
+            details.append(
+                {
+                    "maintenance_id": maintenance_id,
+                    "substation_id": substation_id,
+                    "substation_name": substation_name or "-",
+                    "substation_rank": rank_by_substation_id.get(substation_id, 9999),
+                    "date": self._format_maintenance_date(date_time) or "-",
+                    "date_raw": date_time or "",
+                    "element_name": element_name or "-",
+                    "event_title": maintenance_name or "-",
+                    "description": description,
+                    "operator": user_name or "-",
+                }
+            )
+
+        details.sort(key=lambda item: str(item.get("date_raw", "")), reverse=True)
+        details.sort(
+            key=lambda item: (
+                item.get("substation_rank", 9999),
+                str(item.get("substation_name", "")),
+            )
+        )
+
+        summary = [
+            {
+                "rank": idx + 1,
+                "substation_id": substation_id,
+                "substation_name": substation_names.get(substation_id) or "-",
+                "failures_count": failures_count,
+            }
+            for idx, (substation_id, failures_count) in enumerate(top_substations)
+        ]
+
+        return {
+            "limit": max(1, int(limit or 15)),
+            "top_substations": summary,
+            "details": details,
+            "total_failures": len(fault_maintenance_rows),
+        }
+
+    def _open_top_substations_failures_report_menu(self):
+        from popups import show_message_popup
+
+        report_data = self._build_top_substations_failures_report_data(limit=15)
+        if not report_data:
+            show_message_popup(
+                S["TITLES"].get("INFO", "Πληροφορία"),
+                S["MESSAGES"].get(
+                    "SUBSTATIONS_TOP_FAILURES_EMPTY",
+                    "Δεν βρέθηκαν καταχωρημένες βλάβες.",
+                ),
+            )
+            return
+
+        popup = Popup(
+            title=S["MESSAGES"].get(
+                "SUBSTATIONS_TOP_FAILURES_MENU_TITLE", "Αναφορά Βλαβών (Top 15 Υ/Σ)"
+            ),
+            size_hint=(0.62, 0.44),
+            auto_dismiss=False,
+        )
+        layout = BoxLayout(orientation="vertical", padding=10, spacing=10)
+        layout.add_widget(
+            Label(
+                text=S["MESSAGES"].get(
+                    "SUBSTATIONS_TOP_FAILURES_MENU_PROMPT",
+                    "Επιλέξτε ενέργεια για την αναφορά βλαβών:",
+                ),
+                size_hint_y=None,
+                height=44,
+            )
+        )
+
+        pdf_btn = Button(
+            text=S["MESSAGES"].get(
+                "SUBSTATIONS_TOP_FAILURES_MENU_PDF", "Εκτύπωση αναφοράς σε PDF"
+            ),
+            size_hint_y=0.3,
+        )
+        pdf_btn.bind(
+            on_press=lambda _x: (
+                popup.dismiss(),
+                self._export_top_substations_failures_report_pdf(report_data),
+            )
+        )
+        layout.add_widget(pdf_btn)
+
+        view_btn = Button(
+            text=S["MESSAGES"].get(
+                "SUBSTATIONS_TOP_FAILURES_MENU_VIEW", "Προβολή αναφοράς στην εφαρμογή"
+            ),
+            size_hint_y=0.3,
+        )
+        view_btn.bind(
+            on_press=lambda _x: (
+                popup.dismiss(),
+                self._show_top_substations_failures_report_popup(report_data),
+            )
+        )
+        layout.add_widget(view_btn)
+
+        cancel_btn = Button(
+            text=S["BUTTONS"].get("CANCEL", "Ακύρωση"), size_hint_y=0.22
+        )
+        cancel_btn.bind(on_press=popup.dismiss)
+        layout.add_widget(cancel_btn)
+
+        popup.content = layout
+        popup.open()
+
+    def _show_top_substations_failures_report_popup(self, report_data):
+        from popups import show_message_popup
+
+        if not report_data:
+            show_message_popup(
+                S["TITLES"].get("INFO", "Πληροφορία"),
+                S["MESSAGES"].get(
+                    "SUBSTATIONS_TOP_FAILURES_EMPTY",
+                    "Δεν βρέθηκαν καταχωρημένες βλάβες.",
+                ),
+            )
+            return
+
+        top_substations = report_data.get("top_substations") or []
+        details = report_data.get("details") or []
+        limit = report_data.get("limit", 15)
+
+        popup = Popup(
+            title=S["MESSAGES"].get(
+                "SUBSTATIONS_TOP_FAILURES_POPUP_TITLE",
+                "Αναφορά Βλαβών - Top 15 Υποσταθμοί",
+            ),
+            size_hint=(0.97, 0.95),
+        )
+        self._bind_popup_auto_cleanup(popup, deep=False)
+
+        main_layout = BoxLayout(orientation="vertical", padding=10, spacing=8)
+
+        summary_header = Label(
+            text=S["MESSAGES"]
+            .get(
+                "SUBSTATIONS_TOP_FAILURES_SUMMARY_HEADER",
+                "Top {limit} υποσταθμοί με τις περισσότερες βλάβες:",
+            )
+            .format(limit=limit),
+            size_hint_y=None,
+            height=28,
+            bold=True,
+            halign="left",
+            valign="middle",
+        )
+        summary_header.bind(
+            size=lambda instance, value: setattr(
+                instance, "text_size", (value[0], value[1])
+            )
+        )
+        main_layout.add_widget(summary_header)
+
+        summary_matrix = GridLayout(
+            cols=5,
+            spacing=6,
+            size_hint_y=None,
+            row_force_default=True,
+            row_default_height=52,
+        )
+        summary_matrix.bind(minimum_height=summary_matrix.setter("height"))
+
+        matrix_entries = list(top_substations[:15])
+        for row_idx in range(3):
+            for col_idx in range(5):
+                entry_idx = (row_idx * 5) + col_idx
+                if entry_idx < len(matrix_entries):
+                    row = matrix_entries[entry_idx]
+                    cell_text = (
+                        f"[b]{row.get('rank', '-')}.[/b] "
+                        f"{row.get('substation_name', '-')}\n"
+                        f"Βλάβες: {row.get('failures_count', 0)}"
+                    )
+                else:
+                    cell_text = ""
+                cell = Label(
+                    text=cell_text,
+                    markup=True,
+                    halign="left",
+                    valign="middle",
+                )
+                cell.bind(
+                    size=lambda instance, value: setattr(
+                        instance, "text_size", (max(0, value[0] - 8), value[1])
+                    )
+                )
+                summary_matrix.add_widget(cell)
+
+        main_layout.add_widget(summary_matrix)
+
+        summary_total = Label(
+            text=S["MESSAGES"]
+            .get(
+                "SUBSTATIONS_TOP_FAILURES_TOTAL_FMT",
+                "Συνολικές βλάβες στο αρχείο: {count}",
+            )
+            .format(count=report_data.get("total_failures", 0)),
+            size_hint_y=None,
+            height=24,
+            halign="left",
+            valign="middle",
+        )
+        summary_total.bind(
+            size=lambda instance, value: setattr(
+                instance, "text_size", (value[0], value[1])
+            )
+        )
+        main_layout.add_widget(summary_total)
+
+        header_row = BoxLayout(size_hint_y=None, height=34, spacing=6)
+
+        def _make_header_cell(text, size_hint_x):
+            lbl = Label(text=f"[b]{text}[/b]", markup=True, size_hint_x=size_hint_x)
+            lbl.halign = "center"
+            lbl.valign = "middle"
+            lbl.bind(
+                size=lambda instance, value: setattr(
+                    instance, "text_size", (value[0], value[1])
+                )
+            )
+            return lbl
+
+        header_row.add_widget(_make_header_cell("Υποσταθμός", 0.11))
+        header_row.add_widget(_make_header_cell("Ημερομηνία", 0.07))
+        header_row.add_widget(_make_header_cell("Στοιχείο", 0.08))
+        header_row.add_widget(_make_header_cell("Τίτλος", 0.09))
+        header_row.add_widget(_make_header_cell("Περιγραφή Βλάβης", 0.56))
+        header_row.add_widget(_make_header_cell("Υπεύθυνος", 0.09))
+        main_layout.add_widget(header_row)
+
+        scroll = ScrollView(bar_width=10, scroll_type=["bars", "content"])
+        rows_layout = GridLayout(cols=1, spacing=4, size_hint_y=None)
+        rows_layout.bind(minimum_height=rows_layout.setter("height"))
+
+        def _make_data_cell(text, size_hint_x):
+            lbl = Label(
+                text=str(text or "-"),
+                size_hint_x=size_hint_x,
+                size_hint_y=None,
+                halign="left",
+                valign="top",
+            )
+            lbl.bind(
+                width=lambda instance, value: setattr(
+                    instance, "text_size", (max(0, value - 8), None)
+                ),
+                texture_size=lambda instance, value: setattr(
+                    instance, "height", max(24, value[1] + 8)
+                ),
+            )
+            return lbl
+
+        def _sync_row_height(row_widget, labels):
+            def _sync(*_args):
+                row_widget.height = max(
+                    36,
+                    max((getattr(label, "height", 0) for label in labels), default=30)
+                    + 4,
+                )
+
+            for label in labels:
+                label.bind(height=_sync, texture_size=_sync)
+            _sync()
+
+        def _apply_row_background(row_widget, rgba):
+            try:
+                from kivy.graphics import Color, Rectangle
+
+                with row_widget.canvas.before:
+                    row_widget._bg_color = Color(*rgba)
+                    row_widget._bg_rect = Rectangle(
+                        pos=row_widget.pos, size=row_widget.size
+                    )
+
+                def _update_bg(_inst, _val):
+                    if hasattr(row_widget, "_bg_rect"):
+                        row_widget._bg_rect.pos = row_widget.pos
+                        row_widget._bg_rect.size = row_widget.size
+
+                row_widget.bind(pos=_update_bg, size=_update_bg)
+            except Exception:
+                pass
+
+        for row_idx, row in enumerate(details):
+            row_layout = BoxLayout(size_hint_y=None, spacing=6, padding=(0, 2))
+            background_rgba = (
+                (0.95, 0.96, 0.98, 1) if row_idx % 2 == 0 else (1, 1, 1, 1)
+            )
+            _apply_row_background(row_layout, background_rgba)
+            c_sub = _make_data_cell(row.get("substation_name", "-"), 0.11)
+            c_date = _make_data_cell(row.get("date", "-"), 0.07)
+            c_elem = _make_data_cell(row.get("element_name", "-"), 0.08)
+            c_title = _make_data_cell(row.get("event_title", "-"), 0.09)
+            c_desc = _make_data_cell(row.get("description", "-"), 0.56)
+            c_op = _make_data_cell(row.get("operator", "-"), 0.09)
+            row_layout.add_widget(c_sub)
+            row_layout.add_widget(c_date)
+            row_layout.add_widget(c_elem)
+            row_layout.add_widget(c_title)
+            row_layout.add_widget(c_desc)
+            row_layout.add_widget(c_op)
+            _sync_row_height(row_layout, [c_sub, c_date, c_elem, c_title, c_desc, c_op])
+            rows_layout.add_widget(row_layout)
+
+        if not details:
+            rows_layout.add_widget(
+                Label(
+                    text=S["MESSAGES"].get(
+                        "SUBSTATIONS_TOP_FAILURES_EMPTY_DETAILS",
+                        "Δεν υπάρχουν διαθέσιμες αναλυτικές εγγραφές βλαβών.",
+                    ),
+                    size_hint_y=None,
+                    height=36,
+                )
+            )
+
+        scroll.add_widget(rows_layout)
+        main_layout.add_widget(scroll)
+
+        close_btn = Button(
+            text=S["BUTTONS"].get("CLOSE", "Κλείσιμο"),
+            size_hint_y=None,
+            height=42,
+        )
+        close_btn.bind(on_press=popup.dismiss)
+        main_layout.add_widget(close_btn)
+
+        popup.content = main_layout
+        popup.open()
+
+    def _export_top_substations_failures_report_pdf(self, report_data):
+        from datetime import datetime
+        import os
+        import subprocess
+        import sys
+        import textwrap
+        from popups import show_message_popup
+        from pdf_reports import MaintenanceReportGenerator
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
+
+        if not report_data:
+            show_message_popup(
+                S["TITLES"].get("INFO", "Πληροφορία"),
+                S["MESSAGES"].get(
+                    "SUBSTATIONS_TOP_FAILURES_EMPTY",
+                    "Δεν βρέθηκαν καταχωρημένες βλάβες.",
+                ),
+            )
+            return
+
+        try:
+            pdf_gen = MaintenanceReportGenerator(self.conn)
+            greek_font = getattr(pdf_gen, "greek_font", "Helvetica")
+
+            def _nfc(text):
+                if text is None or text == "":
+                    return "-"
+                return pdf_gen.normalize_text(str(text))
+
+            shared_root = resolve_shared_root(getattr(self, "db_path", None))
+            reports_dir = os.path.join(shared_root, "_EXPORTS", "substation_failures")
+            os.makedirs(reports_dir, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_path = os.path.join(
+                reports_dir, f"TopSubstationFailures_{timestamp}.pdf"
+            )
+
+            doc = SimpleDocTemplate(
+                output_path,
+                pagesize=landscape(A4),
+                leftMargin=10 * mm,
+                rightMargin=10 * mm,
+                topMargin=10 * mm,
+                bottomMargin=10 * mm,
+            )
+            styles = getSampleStyleSheet()
+            story = []
+
+            title_style = ParagraphStyle(
+                "TopSubstationFailuresTitle",
+                parent=styles["Heading1"],
+                fontName=greek_font,
+                fontSize=15,
+                leading=18,
+                alignment=1,
+                spaceAfter=8,
+            )
+            info_style = ParagraphStyle(
+                "TopSubstationFailuresInfo",
+                parent=styles["Normal"],
+                fontName=greek_font,
+                fontSize=9,
+                leading=11,
+                alignment=0,
+                spaceAfter=6,
+            )
+            header_cell_style = ParagraphStyle(
+                "TopSubstationFailuresHeaderCell",
+                parent=styles["Normal"],
+                fontName=greek_font,
+                fontSize=8,
+                leading=10,
+                alignment=0,
+            )
+            body_cell_style = ParagraphStyle(
+                "TopSubstationFailuresBodyCell",
+                parent=styles["Normal"],
+                fontName=greek_font,
+                fontSize=7,
+                leading=9,
+                alignment=0,
+            )
+
+            top_substations = report_data.get("top_substations") or []
+            details = report_data.get("details") or []
+            limit = report_data.get("limit", 15)
+
+            story.append(
+                Paragraph(
+                    _nfc(
+                        S["MESSAGES"].get(
+                            "SUBSTATIONS_TOP_FAILURES_PDF_TITLE",
+                            "Αναφορά Βλαβών - Top 15 Υποσταθμοί",
+                        )
+                    ),
+                    title_style,
+                )
+            )
+            story.append(
+                Paragraph(
+                    _nfc(
+                        S["MESSAGES"]
+                        .get(
+                            "SUBSTATIONS_TOP_FAILURES_TOTAL_FMT",
+                            "Συνολικές βλάβες στο αρχείο: {count}",
+                        )
+                        .format(count=report_data.get("total_failures", 0))
+                    ),
+                    info_style,
+                )
+            )
+            story.append(
+                Paragraph(
+                    _nfc(
+                        S["MESSAGES"]
+                        .get(
+                            "SUBSTATIONS_TOP_FAILURES_SUMMARY_HEADER",
+                            "Top {limit} υποσταθμοί με τις περισσότερες βλάβες:",
+                        )
+                        .format(limit=limit)
+                    ),
+                    info_style,
+                )
+            )
+
+            summary_data = [
+                [
+                    Paragraph(_nfc("Θέση"), header_cell_style),
+                    Paragraph(_nfc("Υποσταθμός"), header_cell_style),
+                    Paragraph(_nfc("Πλήθος Βλαβών"), header_cell_style),
+                ]
+            ]
+            for row in top_substations:
+                summary_data.append(
+                    [
+                        Paragraph(_nfc(row.get("rank")), body_cell_style),
+                        Paragraph(_nfc(row.get("substation_name")), body_cell_style),
+                        Paragraph(_nfc(row.get("failures_count")), body_cell_style),
+                    ]
+                )
+
+            summary_table = Table(
+                summary_data,
+                colWidths=[doc.width * 0.10, doc.width * 0.60, doc.width * 0.30],
+                repeatRows=1,
+            )
+            summary_table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
+                        ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+                        ("GRID", (0, 0), (-1, -1), 0.8, colors.black),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ("FONTNAME", (0, 0), (-1, 0), greek_font),
+                        ("FONTNAME", (0, 1), (-1, -1), greek_font),
+                    ]
+                )
+            )
+            story.append(summary_table)
+            story.append(Spacer(1, 4 * mm))
+
+            details_data = [
+                [
+                    Paragraph(_nfc("Υποσταθμός"), header_cell_style),
+                    Paragraph(_nfc("Ημερομηνία"), header_cell_style),
+                    Paragraph(_nfc("Στοιχείο"), header_cell_style),
+                    Paragraph(_nfc("Τίτλος"), header_cell_style),
+                    Paragraph(_nfc("Περιγραφή Βλάβης"), header_cell_style),
+                    Paragraph(_nfc("Υπεύθυνος"), header_cell_style),
+                ]
+            ]
+
+            def _split_long_description(value, max_chars=180):
+                text_value = str(value or "").strip()
+                if not text_value:
+                    return ["-"]
+                chunks = []
+                for block in text_value.splitlines():
+                    block = block.strip()
+                    if not block:
+                        continue
+                    wrapped = textwrap.wrap(
+                        block,
+                        width=max_chars,
+                        break_long_words=True,
+                        break_on_hyphens=False,
+                    )
+                    chunks.extend(wrapped or [block])
+                if not chunks:
+                    return ["-"]
+
+                grouped = []
+                group_size = 8
+                for idx in range(0, len(chunks), group_size):
+                    grouped.append(
+                        "\n".join(chunks[idx : idx + group_size]).strip() or "-"
+                    )
+                return grouped
+
+            detail_row_ranges = []
+
+            def _paragraph_or_blank(value, allow_blank=False):
+                if allow_blank:
+                    text_value = "" if value is None else str(value)
+                else:
+                    text_value = _nfc(value)
+                return Paragraph(text_value, body_cell_style)
+
+            for detail_idx, row in enumerate(details):
+                description_parts = _split_long_description(row.get("description"))
+                start_row_idx = len(details_data)
+                for part_idx, description_part in enumerate(description_parts):
+                    details_data.append(
+                        [
+                            _paragraph_or_blank(
+                                row.get("substation_name") if part_idx == 0 else "",
+                                allow_blank=(part_idx != 0),
+                            ),
+                            _paragraph_or_blank(
+                                row.get("date") if part_idx == 0 else "",
+                                allow_blank=(part_idx != 0),
+                            ),
+                            _paragraph_or_blank(
+                                row.get("element_name") if part_idx == 0 else "",
+                                allow_blank=(part_idx != 0),
+                            ),
+                            _paragraph_or_blank(
+                                row.get("event_title") if part_idx == 0 else "",
+                                allow_blank=(part_idx != 0),
+                            ),
+                            _paragraph_or_blank(description_part, allow_blank=False),
+                            _paragraph_or_blank(
+                                row.get("operator") if part_idx == 0 else "",
+                                allow_blank=(part_idx != 0),
+                            ),
+                        ]
+                    )
+                end_row_idx = len(details_data) - 1
+                if end_row_idx >= start_row_idx:
+                    detail_row_ranges.append((detail_idx, start_row_idx, end_row_idx))
+
+            details_table = Table(
+                details_data,
+                colWidths=[
+                    doc.width * 0.15,
+                    doc.width * 0.08,
+                    doc.width * 0.10,
+                    doc.width * 0.11,
+                    doc.width * 0.46,
+                    doc.width * 0.10,
+                ],
+                repeatRows=1,
+            )
+            details_table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.grey),
+                        ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+                        ("GRID", (0, 0), (-1, -1), 0.8, colors.black),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                        ("TOPPADDING", (0, 0), (-1, -1), 3),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ("FONTNAME", (0, 0), (-1, 0), greek_font),
+                        ("FONTNAME", (0, 1), (-1, -1), greek_font),
+                    ]
+                )
+            )
+            if detail_row_ranges:
+                zebra_style_ops = []
+                for detail_idx, start_row_idx, end_row_idx in detail_row_ranges:
+                    row_color = (
+                        colors.Color(0.95, 0.96, 0.98)
+                        if detail_idx % 2 == 0
+                        else colors.white
+                    )
+                    zebra_style_ops.append(
+                        ("BACKGROUND", (0, start_row_idx), (-1, end_row_idx), row_color)
+                    )
+                details_table.setStyle(TableStyle(zebra_style_ops))
+            story.append(details_table)
+            doc.build(story)
+
+            open_error = None
+            try:
+                if sys.platform == "win32":
+                    os.startfile(output_path)
+                elif sys.platform == "darwin":
+                    subprocess.call(["open", output_path])
+                else:
+                    subprocess.call(["xdg-open", output_path])
+            except Exception as exc:
+                open_error = str(exc)
+
+            success_message = f"Το PDF αποθηκεύτηκε στο:\n{output_path}"
+            if open_error:
+                success_message += f"\n\nΑποτυχία ανοίγματος PDF:\n{open_error}"
+            show_message_popup(
+                S["TITLES"].get("SUCCESS", "Επιτυχία"),
+                success_message,
+            )
+        except Exception as exc:
+            show_message_popup(
+                S["TITLES"].get("ERROR", "Σφάλμα"),
+                f"Σφάλμα κατά την εξαγωγή PDF:\n{exc}",
+            )
+
     def _display_substations(
         self,
         filter_name=None,
@@ -11997,6 +12744,15 @@ class SubstationApp(App):
                 on_press=lambda _x: self._export_all_substations_coordinates_pdf()
             )
             dga_tools_layout.add_widget(export_coords_btn)
+            top_failures_btn = Button(
+                text=S["MESSAGES"].get(
+                    "SUBSTATIONS_TOP_FAILURES_BTN", "Αναφορά βλαβών (Top 15 Υ/Σ)"
+                )
+            )
+            top_failures_btn.bind(
+                on_press=lambda _x: self._open_top_substations_failures_report_menu()
+            )
+            dga_tools_layout.add_widget(top_failures_btn)
             main_layout.add_widget(dga_tools_layout)
 
         # Create scrollable grid for records
