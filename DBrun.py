@@ -6179,6 +6179,11 @@ class SubstationApp(App):
 
         return _f(self, instance)
 
+    def show_sf6_tanks_popup(self, instance=None):
+        from reports import show_sf6_tanks_popup as _f
+
+        return _f(self, instance)
+
     def _normalize_decimal_numeric_text(self, value, decimal_separator="."):
         from reports import normalize_decimal_numeric_text as _f
 

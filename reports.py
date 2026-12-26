@@ -11,7 +11,7 @@ import time
 import webbrowser
 
 from pdf_reports import generate_sf6_leak_report
-from popups import create_popup, show_message_popup
+from popups import ask_save_file, create_popup, show_message_popup
 from report_sync import safe_generate_and_store_report
 from strings_proxy import STRINGS as S
 
@@ -233,6 +233,1020 @@ def _short_temp_open_copy(path: str, *, existing_path: str | None = None) -> str
     return temp_path
 
 
+def show_sf6_tanks_popup(app, instance=None):
+    """Manage SF6 cylinders and their measurements."""
+    BoxLayout = importlib.import_module("kivy.uix.boxlayout").BoxLayout
+    Button = importlib.import_module("kivy.uix.button").Button
+    Label = importlib.import_module("kivy.uix.label").Label
+    Spinner = importlib.import_module("kivy.uix.spinner").Spinner
+    GridLayout = importlib.import_module("kivy.uix.gridlayout").GridLayout
+    ScrollView = importlib.import_module("kivy.uix.scrollview").ScrollView
+    TextInput = importlib.import_module("kivy.uix.textinput").TextInput
+
+    popup = create_popup("Διαχείριση φιαλών SF6", (0.98, 0.92), auto_dismiss=False)
+    main_layout = BoxLayout(orientation="vertical", padding=10, spacing=8)
+
+    counters_label = Label(
+        text="",
+        size_hint_y=None,
+        height=62,
+        halign="center",
+        valign="middle",
+    )
+    counters_label.bind(
+        width=lambda inst, val: setattr(inst, "text_size", (val, None)),
+        texture_size=lambda inst, val: setattr(inst, "height", max(62, val[1] + 12)),
+    )
+    main_layout.add_widget(counters_label)
+
+    controls = BoxLayout(size_hint_y=None, height=40, spacing=8)
+    add_btn = Button(text="Νέα φιάλη", size_hint_x=0.25)
+    refresh_btn = Button(text="Ανανέωση", size_hint_x=0.25)
+    locations_btn = Button(text="Θέσεις", size_hint_x=0.25)
+    excel_btn = Button(text="Εκτύπωση Excel", size_hint_x=0.25)
+    controls.add_widget(add_btn)
+    controls.add_widget(refresh_btn)
+    controls.add_widget(locations_btn)
+    controls.add_widget(excel_btn)
+    main_layout.add_widget(controls)
+
+    filter_row = BoxLayout(size_hint_y=None, height=42, spacing=8)
+    filter_row.add_widget(Label(text="Κατάσταση:", size_hint_x=0.12))
+    state_filter = Spinner(
+        text="Όλες",
+        values=["Όλες", "ΚΑΘΑΡΑ", "ΒΡΟΜΙΚΑ"],
+        size_hint_x=0.18,
+        size_hint_y=None,
+        height=38,
+    )
+    filter_row.add_widget(state_filter)
+    filter_row.add_widget(Label(text="Θέση:", size_hint_x=0.10))
+    position_filter = Spinner(
+        text="Όλες",
+        values=["Όλες"],
+        size_hint_x=0.22,
+        size_hint_y=None,
+        height=38,
+    )
+    filter_row.add_widget(position_filter)
+    filter_row.add_widget(Label(text="Κατασκευαστής:", size_hint_x=0.12))
+    manufacturer_filter = Spinner(
+        text="Όλοι",
+        values=["Όλοι"],
+        size_hint_x=0.20,
+        size_hint_y=None,
+        height=38,
+    )
+    filter_row.add_widget(manufacturer_filter)
+    filter_row.add_widget(Label(text="Ταξινόμηση:", size_hint_x=0.12))
+    sort_spinner = Spinner(
+        text="Α/Α φιάλης",
+        values=["Α/Α φιάλης", "Υπόλοιπο φθίνουσα", "Υπόλοιπο αύξουσα"],
+        size_hint_x=0.26,
+        size_hint_y=None,
+        height=38,
+    )
+    filter_row.add_widget(sort_spinner)
+    main_layout.add_widget(filter_row)
+
+    table_header = BoxLayout(
+        orientation="horizontal", spacing=2, size_hint_y=None, height=44
+    )
+    header_titles = [
+        "Α/Α",
+        "Κατασκευαστής",
+        "Τύπος",
+        "L",
+        "S/N",
+        "Έτος",
+        "Tare kg",
+        "Ονομ. kg",
+        "Κατάσταση",
+        "Θέση",
+        "Υπόλοιπο kg",
+        "Χρηστ. kg",
+        "Σημείωση",
+        "Τελευταία μέτρηση",
+        "Ενέργειες",
+    ]
+    table_widths = [
+        0.035,
+        0.090,
+        0.095,
+        0.025,
+        0.085,
+        0.060,
+        0.055,
+        0.055,
+        0.065,
+        0.075,
+        0.065,
+        0.065,
+        0.095,
+        0.070,
+        0.065,
+    ]
+    for title, width in zip(header_titles, table_widths):
+        header_label = Label(
+            text=title,
+            font_size="12sp",
+            halign="center",
+            valign="middle",
+            size_hint_x=width,
+            markup=True,
+        )
+        header_label.bind(
+            width=lambda inst, val: setattr(inst, "text_size", (val - 4, None))
+        )
+        table_header.add_widget(header_label)
+    main_layout.add_widget(table_header)
+
+    scroll = ScrollView(bar_width=10, scroll_type=["bars", "content"])
+    table = GridLayout(cols=1, spacing=4, size_hint_y=None, padding=4)
+    table.bind(minimum_height=table.setter("height"))
+    scroll.add_widget(table)
+    main_layout.add_widget(scroll)
+
+    def _number(value):
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text or text in {"-", "#VALUE!", "#N/A"}:
+            return None
+        try:
+            return float(text.replace(",", "."))
+        except ValueError:
+            return None
+
+    def _text(value):
+        return "" if value is None else str(value)
+
+    def _get_locations():
+        cursor = app.conn.cursor()
+        cursor.execute("SELECT name FROM sf6_tank_locations ORDER BY name")
+        return [row[0] for row in cursor.fetchall() if row[0]]
+
+    def _calculate_remaining(tank, measurement):
+        tare = tank.get("tare_weight_kg")
+        weighed = measurement.get("weighed_kg")
+        if tare is None or weighed is None:
+            return None
+        return float(weighed) - float(tare)
+
+    def _calculate_used(tank, measurement):
+        tare = tank.get("tare_weight_kg")
+        nominal = tank.get("nominal_quantity_kg")
+        weighed = measurement.get("weighed_kg")
+        if tare is None or nominal is None or weighed is None:
+            return None
+        return float(tare) + float(nominal) - float(weighed)
+
+    def _remaining_color(remaining, nominal):
+        if remaining is None or nominal is None or float(nominal) <= 0:
+            return (0.75, 0.75, 0.75, 1)
+        ratio = float(remaining) / float(nominal)
+        if ratio <= 1.0 / 3.0:
+            return (0.90, 0.25, 0.25, 1)
+        if ratio <= 2.0 / 3.0:
+            return (1.00, 0.75, 0.20, 1)
+        return (0.25, 0.75, 0.35, 1)
+
+    def _apply_label_background(label, rgba):
+        from kivy.graphics import Color, Rectangle
+
+        try:
+            with label.canvas.before:
+                label._sf6_bg_color = Color(*rgba)
+                label._sf6_bg_rect = Rectangle(pos=label.pos, size=label.size)
+
+            def update(_label, _value):
+                if hasattr(label, "_sf6_bg_rect"):
+                    label._sf6_bg_rect.pos = label.pos
+                    label._sf6_bg_rect.size = label.size
+
+            label.bind(pos=update, size=update)
+        except Exception:
+            pass
+
+    def _apply_table_border(label):
+        try:
+            from kivy.graphics import Color, Line
+
+            with label.canvas.before:
+                label._sf6_border_color = Color(0.72, 0.72, 0.72, 1)
+                label._sf6_border_line = Line(
+                    rectangle=(label.x, label.y, label.width, label.height),
+                    width=1,
+                )
+
+            def update_border(_label, _value):
+                if hasattr(label, "_sf6_border_line"):
+                    label._sf6_border_line.rectangle = (
+                        label.x,
+                        label.y,
+                        label.width,
+                        label.height,
+                    )
+
+            label.bind(pos=update_border, size=update_border)
+        except Exception:
+            pass
+
+    def _export_excel(*_args):
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        except Exception:
+            show_message_popup(
+                "Σφάλμα",
+                "Δεν είναι διαθέσιμο το πακέτο openpyxl για εξαγωγή Excel.",
+            )
+            return
+
+        path = ask_save_file(
+            title="Εξαγωγή φιαλών SF6 σε Excel",
+            default_name="Φιάλες_SF6.xlsx",
+            filetypes=[("Excel", "*.xlsx")],
+        )
+        if not path:
+            return
+
+        cursor = app.conn.cursor()
+        cursor.execute(
+            """
+            SELECT t.id, t.manufacturer, t.tank_type, t.size_l, t.serial_number,
+                   t.manufacture_year, t.tare_weight_kg, t.nominal_quantity_kg,
+                   t.state, t.position, t.comment,
+                   (SELECT m.weighed_kg FROM sf6_tank_measurements m
+                    WHERE m.tank_id=t.id ORDER BY m.measurement_date DESC LIMIT 1),
+                   (SELECT m.measurement_date FROM sf6_tank_measurements m
+                    WHERE m.tank_id=t.id ORDER BY m.measurement_date DESC LIMIT 1)
+            FROM sf6_tanks t
+            ORDER BY t.id
+            """
+        )
+        rows = cursor.fetchall()
+        export_tanks = []
+        remaining_by_id = {}
+        for row in rows:
+            remaining = (
+                float(row[11]) - float(row[6])
+                if row[11] is not None and row[6] is not None
+                else None
+            )
+            remaining_by_id[row[0]] = remaining
+            export_tanks.append(row)
+        if sort_spinner.text == "Υπόλοιπο φθίνουσα":
+            export_tanks.sort(
+                key=lambda row: (
+                    remaining_by_id[row[0]] is None,
+                    -(remaining_by_id[row[0]] or 0),
+                )
+            )
+        elif sort_spinner.text == "Υπόλοιπο αύξουσα":
+            export_tanks.sort(
+                key=lambda row: (
+                    remaining_by_id[row[0]] is None,
+                    remaining_by_id[row[0]] or 0,
+                )
+            )
+        else:
+            export_tanks.sort(key=lambda row: row[0])
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Φιάλες"
+        headers = [
+            "Α/Α",
+            "Κατασκευαστής",
+            "Τύπος",
+            "Χωρητικότητα L",
+            "S/N",
+            "Έτος κατασκευής",
+            "Tare kg",
+            "Ονομ. ποσότητα kg",
+            "Κατάσταση",
+            "Θέση",
+            "Υπόλοιπο kg",
+            "Χρησιμοποιημένο kg",
+            "Σημείωση",
+            "Τελευταία μέτρηση",
+        ]
+        ws.append(headers)
+        for row in export_tanks:
+            remaining = remaining_by_id[row[0]]
+            used = (
+                float(row[6]) + float(row[7]) - float(row[11])
+                if row[6] is not None and row[7] is not None and row[11] is not None
+                else None
+            )
+            ws.append(
+                [
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                    row[9],
+                    remaining,
+                    used,
+                    row[10],
+                    row[12],
+                ]
+            )
+
+        thin = Side(style="thin", color="B0B0B0")
+        header_fill = PatternFill("solid", fgColor="1F4E78")
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+            cell.alignment = Alignment(
+                horizontal="center", vertical="center", wrap_text=True
+            )
+            cell.border = Border(bottom=thin)
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        for column, width in enumerate(
+            [8, 22, 24, 16, 16, 16, 12, 18, 14, 22, 16, 20, 28, 20],
+            start=1,
+        ):
+            ws.column_dimensions[chr(64 + column)].width = width
+        for row_index in range(2, ws.max_row + 1):
+            state = ws.cell(row=row_index, column=9).value
+            remaining_cell = ws.cell(row=row_index, column=11)
+            if state == "ΚΑΘΑΡΑ":
+                ws.cell(row=row_index, column=9).fill = PatternFill(
+                    "solid", fgColor="74C686"
+                )
+            elif state == "ΒΡΟΜΙΚΑ":
+                ws.cell(row=row_index, column=9).fill = PatternFill(
+                    "solid", fgColor="F28B82"
+                )
+            tank_id = ws.cell(row=row_index, column=1).value
+            source_row = next((r for r in export_tanks if r[0] == tank_id), None)
+            remaining = remaining_by_id.get(tank_id)
+            nominal = source_row[7] if source_row else None
+            if remaining is not None and nominal:
+                ratio = remaining / float(nominal)
+                color = (
+                    "F28B82"
+                    if ratio <= 1 / 3
+                    else "FFD966"
+                    if ratio <= 2 / 3
+                    else "74C686"
+                )
+                remaining_cell.fill = PatternFill("solid", fgColor=color)
+            for cell in ws[row_index]:
+                cell.alignment = Alignment(
+                    horizontal="center", vertical="center", wrap_text=True
+                )
+                cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        cursor.execute(
+            """
+            SELECT DISTINCT measurement_date
+            FROM sf6_tank_measurements
+            WHERE measurement_date IS NOT NULL AND TRIM(measurement_date) != ''
+            ORDER BY measurement_date DESC
+            """
+        )
+        measurement_dates = [row[0] for row in cursor.fetchall()]
+        for measurement_date in measurement_dates:
+            cursor.execute(
+                """
+                SELECT tank_id, sf6_percent, h2o, so2, weighed_kg,
+                       pressure_bar, remaining_kg, used_kg
+                FROM sf6_tank_measurements
+                WHERE measurement_date=?
+                ORDER BY tank_id
+                """,
+                (measurement_date,),
+            )
+            measurement_rows = cursor.fetchall()
+            matching_rows = [
+                measurement_row
+                for measurement_row in measurement_rows
+                if measurement_row[0] in {tank[0] for tank in export_tanks}
+            ]
+            if not matching_rows:
+                continue
+
+            sheet_name = str(measurement_date).replace("/", "-")[:31]
+            suffix = 1
+            while sheet_name in wb.sheetnames:
+                suffix += 1
+                sheet_name = f"{str(measurement_date).replace('/', '-')[:27]}-{suffix}"
+            measurement_ws = wb.create_sheet(sheet_name)
+            measurement_ws.append(
+                [
+                    "Α/Α φιάλης",
+                    "Κατασκευαστής",
+                    "Τύπος",
+                    "S/N",
+                    "Κατάσταση",
+                    "Θέση",
+                    "SF6%",
+                    "H2O",
+                    "SO2",
+                    "Ζύγισμα kg",
+                    "Πίεση bar",
+                    "Υπόλοιπο kg",
+                    "Χρησιμοποιημένο kg",
+                ]
+            )
+            filtered_by_id = {tank[0]: tank for tank in export_tanks}
+            for measurement in matching_rows:
+                tank_id = measurement[0]
+                tank = filtered_by_id[tank_id]
+                weighed = measurement[4]
+                remaining = (
+                    float(weighed) - float(tank[6])
+                    if weighed is not None and tank[6] is not None
+                    else None
+                )
+                used = (
+                    float(tank[6]) + float(tank[7]) - float(weighed)
+                    if tank[6] is not None
+                    and tank[7] is not None
+                    and weighed is not None
+                    else None
+                )
+                measurement_ws.append(
+                    [
+                        tank_id,
+                        tank[1],
+                        tank[2],
+                        tank[4],
+                        tank[8],
+                        tank[9],
+                        measurement[1],
+                        measurement[2],
+                        measurement[3],
+                        weighed,
+                        measurement[5],
+                        remaining,
+                        used,
+                    ]
+                )
+            for cell in measurement_ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = header_fill
+                cell.alignment = Alignment(
+                    horizontal="center", vertical="center", wrap_text=True
+                )
+                cell.border = Border(bottom=thin)
+            measurement_ws.freeze_panes = "A2"
+            measurement_ws.auto_filter.ref = measurement_ws.dimensions
+            widths = [12, 22, 18, 16, 14, 22, 10, 10, 10, 16, 14, 16, 22]
+            for index, width in enumerate(widths, start=1):
+                measurement_ws.column_dimensions[chr(64 + index)].width = width
+            for row_index in range(2, measurement_ws.max_row + 1):
+                for cell in measurement_ws[row_index]:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                    cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        try:
+            wb.save(path)
+            show_message_popup(
+                "Ολοκληρώθηκε",
+                f"Η λίστα εξήχθη επιτυχώς:\n{path}",
+            )
+        except Exception as exc:
+            show_message_popup("Σφάλμα", f"Αποτυχία εξαγωγής Excel:\n{exc}")
+
+    def _open_locations_editor():
+        editor = create_popup(
+            "Διαχείριση θέσεων φιαλών", (0.48, 0.64), auto_dismiss=False
+        )
+        layout = BoxLayout(orientation="vertical", padding=10, spacing=8)
+        location_list = GridLayout(cols=1, spacing=4, size_hint_y=None)
+        location_list.bind(minimum_height=location_list.setter("height"))
+
+        def rebuild():
+            location_list.clear_widgets()
+            cursor = app.conn.cursor()
+            cursor.execute("SELECT name FROM sf6_tank_locations ORDER BY name")
+            locations = [row[0] for row in cursor.fetchall()]
+            for location in locations:
+                row = BoxLayout(size_hint_y=None, height=38, spacing=6)
+                row.add_widget(Label(text=location, halign="left", valign="middle"))
+                cursor.execute(
+                    "SELECT COUNT(*) FROM sf6_tanks WHERE position=?",
+                    (location,),
+                )
+                assigned = cursor.fetchone()[0]
+                remove = Button(
+                    text="Διαγραφή" if assigned == 0 else f"Σε χρήση ({assigned})",
+                    size_hint_x=0.28,
+                    disabled=assigned > 0,
+                )
+
+                def remove_location(_instance, name=location):
+                    cursor.execute(
+                        "DELETE FROM sf6_tank_locations WHERE name=?",
+                        (name,),
+                    )
+                    app.conn.commit()
+                    rebuild()
+
+                remove.bind(on_press=remove_location)
+                row.add_widget(remove)
+                location_list.add_widget(row)
+
+        rebuild()
+        layout.add_widget(location_list)
+        add_row = BoxLayout(size_hint_y=None, height=40, spacing=6)
+        new_location = TextInput(text="", multiline=False)
+        add_row.add_widget(new_location)
+        add_btn_location = Button(text="Προσθήκη", size_hint_x=0.30)
+
+        def add_location(_instance):
+            name = new_location.text.strip()
+            if not name:
+                return
+            cursor = app.conn.cursor()
+            cursor.execute(
+                "INSERT OR IGNORE INTO sf6_tank_locations(name) VALUES (?)",
+                (name,),
+            )
+            app.conn.commit()
+            new_location.text = ""
+            rebuild()
+
+        add_btn_location.bind(on_press=add_location)
+        add_row.add_widget(add_btn_location)
+        layout.add_widget(add_row)
+        close_row = BoxLayout(size_hint_y=None, height=40)
+        close_button = Button(text="Κλείσιμο")
+        close_button.bind(on_press=lambda _x: (editor.dismiss(), refresh()))
+        close_row.add_widget(close_button)
+        layout.add_widget(close_row)
+        editor.content = layout
+        editor.open()
+
+    def _open_tank_editor(tank=None):
+        editor = create_popup(
+            "Νέα φιάλη" if tank is None else "Επεξεργασία φιάλης",
+            (0.72, 0.78),
+            auto_dismiss=False,
+        )
+        layout = BoxLayout(orientation="vertical", padding=10, spacing=6)
+        form = GridLayout(cols=4, spacing=6, size_hint_y=None)
+        form.bind(minimum_height=form.setter("height"))
+
+        fields = {}
+        labels = [
+            ("id", "Αριθμός υπηρεσίας"),
+            ("manufacturer", "Κατασκευαστής"),
+            ("tank_type", "Τύπος"),
+            ("serial_number", "S/N"),
+            ("manufacture_year", "Έτος κατασκευής"),
+            ("tare_weight_kg", "Tare (kg)"),
+            ("nominal_quantity_kg", "Ονομ. ποσότητα (kg)"),
+            ("comment", "Σημείωση"),
+        ]
+        for key, label in labels:
+            form.add_widget(Label(text=label + ":", size_hint_y=None, height=36))
+            text = "" if tank is None else _text(tank.get(key))
+            field = TextInput(text=text, multiline=False, size_hint_y=None, height=36)
+            fields[key] = field
+            form.add_widget(field)
+
+        form.add_widget(Label(text="Χωρητικότητα (L):", size_hint_y=None, height=36))
+        size_text = "" if tank is None else _text(tank.get("size_l"))
+        size_spinner = Spinner(
+            text=(size_text or "40"),
+            values=["10", "40"],
+            size_hint_y=None,
+            height=36,
+        )
+        if size_text and size_text not in size_spinner.values:
+            size_spinner.values = list(size_spinner.values) + [size_text]
+        fields["size_l"] = size_spinner
+        form.add_widget(size_spinner)
+
+        form.add_widget(Label(text="Κατάσταση:", size_hint_y=None, height=36))
+        state_spinner = Spinner(
+            text=("ΒΡΟΜΙΚΑ" if tank is None else _text(tank.get("state"))),
+            values=["ΒΡΟΜΙΚΑ", "ΚΑΘΑΡΑ"],
+            size_hint_y=None,
+            height=36,
+        )
+        if tank and tank.get("state") not in state_spinner.values:
+            state_spinner.values = list(state_spinner.values) + [
+                _text(tank.get("state"))
+            ]
+        form.add_widget(state_spinner)
+        form.add_widget(Label(text="Θέση:", size_hint_y=None, height=36))
+        position_spinner = Spinner(
+            text=("ΑΠΟΘΗΚΗ (ΠΙΛΑΤΗ)" if tank is None else _text(tank.get("position"))),
+            values=_get_locations(),
+            size_hint_y=None,
+            height=36,
+        )
+        if tank and tank.get("position") not in position_spinner.values:
+            position_spinner.values = list(position_spinner.values) + [
+                _text(tank.get("position"))
+            ]
+        form.add_widget(position_spinner)
+        layout.add_widget(form)
+
+        actions = BoxLayout(size_hint_y=None, height=40, spacing=8)
+
+        def save_tank(_instance):
+            try:
+                tank_id = int(fields["id"].text.strip())
+            except ValueError:
+                show_message_popup(
+                    "Σφάλμα", "Ο αριθμός υπηρεσίας πρέπει να είναι ακέραιος."
+                )
+                return
+            cursor = app.conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO sf6_tanks
+                    (id, manufacturer, tank_type, size_l, serial_number,
+                     manufacture_year, tare_weight_kg, nominal_quantity_kg,
+                     state, position, comment, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                    manufacturer=excluded.manufacturer,
+                    tank_type=excluded.tank_type,
+                    size_l=excluded.size_l,
+                    serial_number=excluded.serial_number,
+                    manufacture_year=excluded.manufacture_year,
+                    tare_weight_kg=excluded.tare_weight_kg,
+                    nominal_quantity_kg=excluded.nominal_quantity_kg,
+                    state=excluded.state,
+                    position=excluded.position,
+                    comment=excluded.comment,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    tank_id,
+                    fields["manufacturer"].text.strip() or None,
+                    fields["tank_type"].text.strip() or None,
+                    _number(fields["size_l"].text),
+                    fields["serial_number"].text.strip() or None,
+                    fields["manufacture_year"].text.strip() or None,
+                    _number(fields["tare_weight_kg"].text),
+                    _number(fields["nominal_quantity_kg"].text),
+                    state_spinner.text,
+                    position_spinner.text,
+                    fields["comment"].text.strip() or None,
+                ),
+            )
+            app.conn.commit()
+            editor.dismiss()
+            refresh()
+
+        save_btn = Button(text="Αποθήκευση")
+        save_btn.bind(on_press=save_tank)
+        actions.add_widget(save_btn)
+        cancel_btn = Button(text="Άκυρο")
+        cancel_btn.bind(on_press=lambda _x: editor.dismiss())
+        actions.add_widget(cancel_btn)
+        layout.add_widget(actions)
+        editor.content = layout
+        editor.open()
+
+    def _open_measurement_editor(tank_id):
+        editor = create_popup(
+            "Μετρήσεις φιάλης #" + str(tank_id), (0.82, 0.82), auto_dismiss=False
+        )
+        layout = BoxLayout(orientation="vertical", padding=10, spacing=6)
+        cursor = app.conn.cursor()
+        cursor.execute(
+            "SELECT tare_weight_kg, nominal_quantity_kg FROM sf6_tanks WHERE id=?",
+            (tank_id,),
+        )
+        tank_values = cursor.fetchone()
+        tank = {
+            "tare_weight_kg": tank_values[0] if tank_values else None,
+            "nominal_quantity_kg": tank_values[1] if tank_values else None,
+        }
+        scroll_view = ScrollView(bar_width=10, scroll_type=["bars", "content"])
+        rows_layout = GridLayout(cols=1, spacing=4, size_hint_y=None, padding=4)
+        rows_layout.bind(minimum_height=rows_layout.setter("height"))
+
+        cursor.execute(
+            """
+            SELECT id, measurement_date, sf6_percent, h2o, so2, weighed_kg,
+                   pressure_bar, remaining_kg, used_kg
+            FROM sf6_tank_measurements
+            WHERE tank_id=?
+            ORDER BY measurement_date DESC
+            """,
+            (tank_id,),
+        )
+        measurements = cursor.fetchall()
+        if not measurements:
+            rows_layout.add_widget(
+                Label(text="Δεν υπάρχουν μετρήσεις.", size_hint_y=None, height=40)
+            )
+        else:
+            header = "Ημερομηνία | SF6% | H2O | SO2 | Ζύγισμα | bar | Υπόλοιπο | Χρησιμοποιημένο"
+            rows_layout.add_widget(Label(text=header, size_hint_y=None, height=34))
+            for row in measurements:
+                measurement = {
+                    "weighed_kg": row[5],
+                    "remaining_kg": row[7],
+                    "used_kg": row[8],
+                }
+                remaining = _calculate_remaining(tank, measurement)
+                used = _calculate_used(tank, measurement)
+                values = (
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    remaining,
+                    used,
+                )
+                text = " | ".join(
+                    "-"
+                    if value is None
+                    else str(round(value, 2) if isinstance(value, float) else value)
+                    for value in values
+                )
+                rows_layout.add_widget(Label(text=text, size_hint_y=None, height=34))
+
+        scroll_view.add_widget(rows_layout)
+        layout.add_widget(scroll_view)
+        form = GridLayout(cols=4, spacing=5, size_hint_y=None)
+        form.bind(minimum_height=form.setter("height"))
+        names = [
+            ("date", "Ημερομηνία (ΕΕΕΕ-MM-DD)", "2026-12-23"),
+            ("sf6_percent", "SF6%", ""),
+            ("h2o", "H2O", ""),
+            ("so2", "SO2", ""),
+            ("weighed_kg", "Ζύγισμα (kg)", ""),
+            ("pressure_bar", "Πίεση (bar)", ""),
+        ]
+        fields = {}
+        for key, label, default in names:
+            form.add_widget(Label(text=label + ":", size_hint_y=None, height=34))
+            field = TextInput(
+                text=default, multiline=False, size_hint_y=None, height=34
+            )
+            fields[key] = field
+            form.add_widget(field)
+        layout.add_widget(form)
+
+        actions = BoxLayout(size_hint_y=None, height=40, spacing=8)
+
+        def save_measurement(_instance):
+            date_text = fields["date"].text.strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_text):
+                show_message_popup("Σφάλμα", "Χρησιμοποιήστε ημερομηνία ΕΕΕΕ-MM-DD.")
+                return
+            weighed_kg = _number(fields["weighed_kg"].text)
+            measurement = {"weighed_kg": weighed_kg}
+            remaining_kg = _calculate_remaining(tank, measurement)
+            used_kg = _calculate_used(tank, measurement)
+            cursor = app.conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO sf6_tank_measurements
+                    (tank_id, measurement_date, sf6_percent, h2o, so2,
+                     weighed_kg, pressure_bar, remaining_kg, used_kg, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(tank_id, measurement_date) DO UPDATE SET
+                    sf6_percent=excluded.sf6_percent,
+                    h2o=excluded.h2o,
+                    so2=excluded.so2,
+                    weighed_kg=excluded.weighed_kg,
+                    pressure_bar=excluded.pressure_bar,
+                    remaining_kg=excluded.remaining_kg,
+                    used_kg=excluded.used_kg,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    tank_id,
+                    date_text,
+                    _number(fields["sf6_percent"].text),
+                    _number(fields["h2o"].text),
+                    _number(fields["so2"].text),
+                    weighed_kg,
+                    _number(fields["pressure_bar"].text),
+                    remaining_kg,
+                    used_kg,
+                ),
+            )
+            app.conn.commit()
+            editor.dismiss()
+            refresh()
+
+        save_btn = Button(text="Αποθήκευση")
+        save_btn.bind(on_press=save_measurement)
+        actions.add_widget(save_btn)
+        close = Button(text="Κλείσιμο")
+        close.bind(on_press=lambda _x: editor.dismiss())
+        actions.add_widget(close)
+        layout.add_widget(actions)
+        editor.content = layout
+        editor.open()
+
+    def refresh(*_args):
+        table.clear_widgets()
+        cursor = app.conn.cursor()
+        locations = _get_locations()
+        position_filter.values = ["Όλες"] + locations
+        if position_filter.text not in position_filter.values:
+            position_filter.text = "Όλες"
+        cursor.execute(
+            """
+            SELECT DISTINCT manufacturer
+            FROM sf6_tanks
+            WHERE manufacturer IS NOT NULL AND TRIM(manufacturer) != ''
+            ORDER BY manufacturer
+            """
+        )
+        manufacturers = [row[0] for row in cursor.fetchall()]
+        manufacturer_filter.values = ["Όλοι"] + manufacturers
+        if manufacturer_filter.text not in manufacturer_filter.values:
+            manufacturer_filter.text = "Όλοι"
+        cursor.execute("SELECT COUNT(*) FROM sf6_tanks WHERE state='ΒΡΟΜΙΚΑ'")
+        dirty = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) FROM sf6_tanks WHERE state='ΚΑΘΑΡΑ'")
+        clean = cursor.fetchone()[0]
+        position_counts = {}
+        for position in locations:
+            cursor.execute(
+                "SELECT COUNT(*) FROM sf6_tanks WHERE position=?", (position,)
+            )
+            position_counts[position] = cursor.fetchone()[0]
+        counters_label.text = f"ΒΡΟΜΙΚΑ: {dirty}  |  ΚΑΘΑΡΑ: {clean}\n" + "  |  ".join(
+            f"{position}: {position_counts[position]}" for position in locations
+        )
+        cursor.execute(
+            """
+            SELECT t.id, t.manufacturer, t.tank_type, t.size_l, t.serial_number,
+                   t.manufacture_year, t.tare_weight_kg, t.nominal_quantity_kg,
+                   t.state, t.position, t.comment,
+                   (SELECT m.weighed_kg FROM sf6_tank_measurements m
+                    WHERE m.tank_id=t.id ORDER BY m.measurement_date DESC LIMIT 1),
+                   (SELECT m.measurement_date FROM sf6_tank_measurements m
+                    WHERE m.tank_id=t.id ORDER BY m.measurement_date DESC LIMIT 1)
+            FROM sf6_tanks t
+            ORDER BY t.id
+            """
+        )
+        tanks = cursor.fetchall()
+        filtered_tanks = []
+        remaining_by_id = {}
+        for row in tanks:
+            state = row[8]
+            position = row[9]
+            if state_filter.text != "Όλες" and state != state_filter.text:
+                continue
+            if position_filter.text != "Όλες" and position != position_filter.text:
+                continue
+            if (
+                manufacturer_filter.text != "Όλοι"
+                and row[1] != manufacturer_filter.text
+            ):
+                continue
+            tare = row[6]
+            weighed = row[11]
+            remaining = (
+                float(weighed) - float(tare)
+                if tare is not None and weighed is not None
+                else None
+            )
+            remaining_by_id[row[0]] = remaining
+            filtered_tanks.append(row)
+        if sort_spinner.text == "Υπόλοιπο φθίνουσα":
+            filtered_tanks.sort(
+                key=lambda row: (
+                    remaining_by_id[row[0]] is None,
+                    -(remaining_by_id[row[0]] or 0),
+                )
+            )
+        elif sort_spinner.text == "Υπόλοιπο αύξουσα":
+            filtered_tanks.sort(
+                key=lambda row: (
+                    remaining_by_id[row[0]] is None,
+                    remaining_by_id[row[0]] or 0,
+                )
+            )
+        else:
+            filtered_tanks.sort(key=lambda row: row[0])
+        tanks = filtered_tanks
+        for row in tanks:
+            tank = dict(
+                zip(
+                    [
+                        "id",
+                        "manufacturer",
+                        "tank_type",
+                        "size_l",
+                        "serial_number",
+                        "manufacture_year",
+                        "tare_weight_kg",
+                        "nominal_quantity_kg",
+                        "state",
+                        "position",
+                        "comment",
+                        "weighed_kg",
+                        "measurement_date",
+                    ],
+                    row,
+                )
+            )
+            measurement = {"weighed_kg": tank["weighed_kg"]}
+            remaining = _calculate_remaining(tank, measurement)
+            used = _calculate_used(tank, measurement)
+            item = BoxLayout(
+                orientation="horizontal", spacing=2, size_hint_y=None, height=58
+            )
+            values = [
+                str(tank["id"]),
+                tank["manufacturer"] or "-",
+                tank["tank_type"] or "-",
+                str(tank["size_l"]) if tank["size_l"] is not None else "-",
+                tank["serial_number"] or "-",
+                tank["manufacture_year"] or "-",
+                str(tank["tare_weight_kg"])
+                if tank["tare_weight_kg"] is not None
+                else "-",
+                str(tank["nominal_quantity_kg"])
+                if tank["nominal_quantity_kg"] is not None
+                else "-",
+                tank["state"] or "-",
+                tank["position"] or "-",
+                "-" if remaining is None else f"{remaining:.2f}",
+                "-" if used is None else f"{used:.2f}",
+                tank["comment"] or "-",
+                tank["measurement_date"] or "-",
+            ]
+            for index, value in enumerate(values):
+                label = Label(
+                    text=str(value),
+                    font_size="12sp",
+                    halign="center",
+                    valign="middle",
+                    size_hint_x=table_widths[index],
+                )
+                label.bind(
+                    width=lambda inst, val: setattr(
+                        inst, "text_size", (max(20, val - 6), None)
+                    ),
+                )
+                _apply_table_border(label)
+                if index == 8:
+                    _apply_label_background(
+                        label,
+                        (0.25, 0.75, 0.35, 1)
+                        if tank["state"] == "ΚΑΘΑΡΑ"
+                        else (0.90, 0.25, 0.25, 1)
+                        if tank["state"] == "ΒΡΟΜΙΚΑ"
+                        else (0.75, 0.75, 0.75, 1),
+                    )
+                elif index == 10:
+                    _apply_label_background(
+                        label,
+                        _remaining_color(remaining, tank["nominal_quantity_kg"]),
+                    )
+                item.add_widget(label)
+            actions = BoxLayout(spacing=3, size_hint_x=table_widths[14])
+            edit = Button(text="Επεξ.", font_size="11sp")
+            edit.bind(on_press=lambda _x, t=tank: _open_tank_editor(t))
+            actions.add_widget(edit)
+            measure = Button(text="Μετρ.", font_size="11sp")
+            measure.bind(
+                on_press=lambda _x, tid=tank["id"]: _open_measurement_editor(tid)
+            )
+            actions.add_widget(measure)
+            item.add_widget(actions)
+            table.add_widget(item)
+
+    bottom_row = BoxLayout(size_hint_y=None, height=42, spacing=8)
+    close_btn = Button(text="Κλείσιμο")
+    close_btn.bind(on_press=lambda _x: popup.dismiss())
+    bottom_row.add_widget(close_btn)
+    main_layout.add_widget(bottom_row)
+
+    add_btn.bind(on_press=lambda _x: _open_tank_editor())
+    refresh_btn.bind(on_press=refresh)
+    locations_btn.bind(on_press=lambda _x: _open_locations_editor())
+    excel_btn.bind(on_press=_export_excel)
+    state_filter.bind(text=lambda *_args: refresh())
+    position_filter.bind(text=lambda *_args: refresh())
+    manufacturer_filter.bind(text=lambda *_args: refresh())
+    sort_spinner.bind(text=lambda *_args: refresh())
+    popup.content = main_layout
+    refresh()
+    popup.open()
+    return popup
+
+
 def show_sf6_management_popup(
     app,
     instance=None,
@@ -323,6 +1337,9 @@ def show_sf6_management_popup(
     control_row.add_widget(print_btn)
     excel_btn = Button(text=S["MESSAGES"].get("EXCEL", "Excel"), size_hint_x=0.2)
     control_row.add_widget(excel_btn)
+    tanks_btn = Button(text="Φιάλες SF6", size_hint_x=0.2)
+    tanks_btn.bind(on_press=lambda instance: show_sf6_tanks_popup(app, instance))
+    control_row.add_widget(tanks_btn)
     main_layout.add_widget(control_row)
 
     summary_label = Label(text="", size_hint_y=None, height=60)

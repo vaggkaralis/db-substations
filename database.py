@@ -1,7 +1,125 @@
 import sqlite3
+import os
 
 from settings import DB_PATH
 from strings_proxy import STRINGS as S
+
+
+def _clean_sf6_import_value(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text in {"-", "#VALUE!", "#N/A", "#DIV/0!"}:
+        return None
+    return text
+
+
+def _import_sf6_tanks(cursor, workbook_path=None):
+    if workbook_path is None:
+        candidates = [
+            r"C:\Users\e.karalis\OneDrive - Hellenic Electricity Distribution Network Operator S.A\60_Projects\Καταγραφή SF6\Φιάλες_SF6_ΔΕΣΔ_ΚΣΥΣΜΘ_ΤΕΙ.xlsx",
+            os.path.join(
+                os.path.dirname(DB_PATH),
+                "..",
+                "Καταγραφή SF6",
+                "Φιάλες_SF6_ΔΕΣΔ_ΚΣΥΣΜΘ_ΤΕΙ.xlsx",
+            ),
+        ]
+        workbook_path = next(
+            (path for path in candidates if os.path.isfile(path)), None
+        )
+    if not workbook_path:
+        return
+    workbook_path = os.path.abspath(workbook_path)
+    if not os.path.isfile(workbook_path):
+        return
+    try:
+        import openpyxl
+
+        workbook = openpyxl.load_workbook(workbook_path, data_only=True)
+        sheet = workbook.active
+        for row in sheet.iter_rows(min_row=3, values_only=True):
+            if not row or row[0] is None:
+                continue
+            try:
+                tank_id = int(row[0])
+            except (TypeError, ValueError):
+                continue
+
+            def _number(value):
+                clean = _clean_sf6_import_value(value)
+                if clean is None:
+                    return None
+                try:
+                    return float(str(clean).replace(",", "."))
+                except ValueError:
+                    return None
+
+            values = (
+                tank_id,
+                _clean_sf6_import_value(row[1]),
+                _clean_sf6_import_value(row[2]),
+                _number(row[3]),
+                _clean_sf6_import_value(row[4]),
+                _clean_sf6_import_value(row[5]),
+                _number(row[6]),
+                _number(row[7]),
+                _clean_sf6_import_value(row[8]),
+                _clean_sf6_import_value(row[9]),
+                _clean_sf6_import_value(row[10]),
+            )
+            cursor.execute(
+                """
+                INSERT INTO sf6_tanks
+                    (id, manufacturer, tank_type, size_l, serial_number,
+                     manufacture_year, tare_weight_kg, nominal_quantity_kg,
+                     state, position, comment)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                values,
+            )
+
+            weighed_kg = _number(row[14])
+            tare_weight_kg = values[6]
+            nominal_quantity_kg = values[7]
+            remaining_kg = (
+                weighed_kg - tare_weight_kg
+                if weighed_kg is not None and tare_weight_kg is not None
+                else None
+            )
+            used_kg = (
+                tare_weight_kg + nominal_quantity_kg - weighed_kg
+                if tare_weight_kg is not None
+                and nominal_quantity_kg is not None
+                and weighed_kg is not None
+                else None
+            )
+            measurement_values = (
+                tank_id,
+                "2026-12-23",
+                _number(row[11]),
+                _number(row[12]),
+                _number(row[13]),
+                weighed_kg,
+                _number(row[15]),
+                remaining_kg,
+                used_kg,
+            )
+            if any(value is not None for value in measurement_values[2:]):
+                cursor.execute(
+                    """
+                    INSERT INTO sf6_tank_measurements
+                        (tank_id, measurement_date, sf6_percent, h2o,
+                         so2, weighed_kg, pressure_bar, remaining_kg, used_kg)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tank_id, measurement_date) DO NOTHING
+                    """,
+                    measurement_values,
+                )
+        workbook.close()
+    except Exception:
+        return
 
 
 def init_db(db_path: str = None) -> sqlite3.Connection:
@@ -1309,6 +1427,98 @@ def init_db(db_path: str = None) -> sqlite3.Connection:
         )
     except Exception:
         pass
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sf6_tanks (
+            id INTEGER PRIMARY KEY,
+            manufacturer TEXT,
+            tank_type TEXT,
+            size_l REAL,
+            serial_number TEXT,
+            manufacture_year TEXT,
+            tare_weight_kg REAL,
+            nominal_quantity_kg REAL,
+            state TEXT,
+            position TEXT,
+            comment TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sf6_tank_measurements (
+            id INTEGER PRIMARY KEY,
+            tank_id INTEGER NOT NULL,
+            measurement_date TEXT NOT NULL,
+            sf6_percent REAL,
+            h2o REAL,
+            so2 REAL,
+            weighed_kg REAL,
+            pressure_bar REAL,
+            remaining_kg REAL,
+            used_kg REAL,
+            created_at TEXT,
+            updated_at TEXT,
+            FOREIGN KEY(tank_id) REFERENCES sf6_tanks(id) ON DELETE CASCADE,
+            UNIQUE(tank_id, measurement_date)
+        )
+        """
+    )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sf6_tank_locations (
+            id INTEGER PRIMARY KEY,
+            name TEXT
+        )
+        """
+    )
+    try:
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_sf6_tank_locations_name ON sf6_tank_locations(name)"
+        )
+    except Exception:
+        pass
+    cursor.executemany(
+        "INSERT OR IGNORE INTO sf6_tank_locations(name) VALUES (?)",
+        [("RENAULT",), ("ΑΠΟΘΗΚΗ (ΠΙΛΑΤΗ)",), ("NV",), ("ΜΟΝΤΑΖ",), ("ΑΠΟΘΗΚΗ",)],
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sf6_tank_measurements_tank "
+        "ON sf6_tank_measurements(tank_id, measurement_date)"
+    )
+    _import_sf6_tanks(cursor)
+    cursor.execute(
+        """
+        INSERT OR IGNORE INTO sf6_tank_locations(name)
+        SELECT DISTINCT position
+        FROM sf6_tanks
+        WHERE position IS NOT NULL AND TRIM(position) != ''
+        """
+    )
+    cursor.execute(
+        """
+        UPDATE sf6_tank_measurements
+        SET remaining_kg = (
+                weighed_kg -
+                (SELECT tare_weight_kg FROM sf6_tanks WHERE sf6_tanks.id = sf6_tank_measurements.tank_id)
+            ),
+            used_kg = (
+                (SELECT tare_weight_kg FROM sf6_tanks WHERE sf6_tanks.id = sf6_tank_measurements.tank_id) +
+                (SELECT nominal_quantity_kg FROM sf6_tanks WHERE sf6_tanks.id = sf6_tank_measurements.tank_id) -
+                weighed_kg
+            )
+        WHERE weighed_kg IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM sf6_tanks
+              WHERE sf6_tanks.id = sf6_tank_measurements.tank_id
+                AND sf6_tanks.tare_weight_kg IS NOT NULL
+                AND sf6_tanks.nominal_quantity_kg IS NOT NULL
+          )
+        """
+    )
 
     conn.commit()
     return conn
