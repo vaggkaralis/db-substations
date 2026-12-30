@@ -90,6 +90,34 @@ def test_imported_maintenance_attachments_copy_once_to_primary_instance_folder(
     assert report_rows == 0
 
 
+def test_existing_pdf_attachment_copies_to_all_maintenance_instance_folders(tmp_path):
+    db_path = tmp_path / "test.db"
+    conn = init_db(str(db_path))
+    _seed_multi_element_maintenance_fixture(conn)
+
+    source_dir = tmp_path / "incoming"
+    source_dir.mkdir()
+    pdf = source_dir / "Ρ515 , ΜΠΟΤΣΑΡΗ.PDF"
+    pdf.write_bytes(b"%PDF-1.4\n%fake\n")
+
+    result = ensure_maintenance_folders(
+        conn,
+        maintenance_id=100,
+        substation_id=1,
+        maintenance_name="Older Maintenance",
+        maintenance_type="Ετήσια",
+        date_time="2026-03-25 08:00:00",
+        element_ids=[14, 17, 19],
+        attachment_paths=[str(pdf)],
+        db_path=str(db_path),
+        copy_to_all_instance_folders=True,
+    )
+
+    assert result["copied_media_count"] >= 2
+    for folder in result["folders"]:
+        assert (Path(folder["instance_folder"]) / pdf.name).is_file()
+
+
 def test_ensure_maintenance_folders_can_rebuild_paths_from_current_elements(tmp_path):
     db_path = tmp_path / "test.db"
     conn = init_db(str(db_path))

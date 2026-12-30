@@ -941,8 +941,20 @@ class MaintenanceReportGenerator:
         ) = maintenance
 
         # Get element details
+        c.execute("PRAGMA table_info(element_models)")
+        element_model_columns = {row[1] for row in c.fetchall()}
+        rated_current_select = (
+            "em.rated_normal_current_a"
+            if "rated_normal_current_a" in element_model_columns
+            else "NULL"
+        )
+        rated_short_select = (
+            "em.rated_short_circuit_breaking_current_ka"
+            if "rated_short_circuit_breaking_current_ka" in element_model_columns
+            else "NULL"
+        )
         c.execute(
-            """
+            f"""
             SELECT
                 e.id,
                 e.element_type,
@@ -955,7 +967,9 @@ class MaintenanceReportGenerator:
                 e.gate,
                 e.manufacture_year,
                 em.manufacturer as model_manufacturer,
-                em.model_name
+                em.model_name,
+                {rated_current_select},
+                {rated_short_select}
             FROM elements e
             LEFT JOIN element_models em ON e.element_model_id = em.id
             WHERE e.id = ?
@@ -980,6 +994,8 @@ class MaintenanceReportGenerator:
             manufacture_year,
             model_manufacturer,
             model_name,
+            rated_normal_current_a,
+            rated_short_circuit_breaking_current_ka,
         ) = element
 
         # Legacy records can have a NULL breaker category; default to oil report
@@ -989,8 +1005,13 @@ class MaintenanceReportGenerator:
             breaker_category = "Ελαίου"
 
         # Get maintenance measurements for this element
+        c.execute("PRAGMA table_info(maintenance_elements)")
+        measurement_columns = {row[1] for row in c.fetchall()}
+        data_json_select = (
+            ",\n                data_json" if "data_json" in measurement_columns else ""
+        )
         c.execute(
-            """
+            f"""
             SELECT
                 element_comments,
                 insulation_closed_fa_ground,
@@ -1021,6 +1042,7 @@ class MaintenanceReportGenerator:
                 vidar_fa,
                 vidar_fb,
                 vidar_fc
+                {data_json_select}
             FROM maintenance_elements
             WHERE maintenance_id = ? AND element_id = ?
         """,
@@ -1250,6 +1272,8 @@ class MaintenanceReportGenerator:
             manufacture_year,
             model_manufacturer,
             model_name,
+            rated_normal_current_a,
+            rated_short_circuit_breaking_current_ka,
         ) = element_data
 
         # Use model data if available, otherwise element data
@@ -1270,7 +1294,22 @@ class MaintenanceReportGenerator:
                 display_manufacturer or "-",
             ],
             ["Μοντέλο:", display_model or "-"],
-            ["Τάση (kV):", voltage_level or "-"],
+            [
+                "Τάση (kV):",
+                voltage_level or ("150" if "ΥΤ" in str(elem_type or "") else "-"),
+            ],
+            [
+                "Ονομαστική Ένταση:",
+                str(rated_normal_current_a).strip()
+                if rated_normal_current_a is not None
+                else "-",
+            ],
+            [
+                "Ι Βραχυκυκλώματος:",
+                str(rated_short_circuit_breaking_current_ka).strip()
+                if rated_short_circuit_breaking_current_ka is not None
+                else "-",
+            ],
             ["Πύλη:", gate or "-"],
             ["Έτος Κατασκευής:", manufacture_year or "-"],
             ["", ""],
@@ -1290,13 +1329,13 @@ class MaintenanceReportGenerator:
                 [
                     # Header rows
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#4472C4")),
-                    ("BACKGROUND", (0, 9), (-1, 9), colors.HexColor("#4472C4")),
+                    ("BACKGROUND", (0, 10), (-1, 10), colors.HexColor("#4472C4")),
                     ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
-                    ("TEXTCOLOR", (0, 9), (-1, 9), colors.whitesmoke),
+                    ("TEXTCOLOR", (0, 10), (-1, 10), colors.whitesmoke),
                     ("FONTNAME", (0, 0), (-1, 0), self.greek_font),
-                    ("FONTNAME", (0, 9), (-1, 9), self.greek_font),
+                    ("FONTNAME", (0, 10), (-1, 10), self.greek_font),
                     ("FONTSIZE", (0, 0), (-1, 0), 12),
-                    ("FONTSIZE", (0, 9), (-1, 9), 12),
+                    ("FONTSIZE", (0, 10), (-1, 10), 12),
                     # All cells
                     ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
                     (
@@ -1321,6 +1360,9 @@ class MaintenanceReportGenerator:
     def _create_measurements_table(self, measurements, breaker_category):
         """Create measurements table for insulation and contact resistance"""
         breaker_category = (breaker_category or "").strip()
+        measurement_values = list(measurements)
+        while len(measurement_values) < 30:
+            measurement_values.append(None)
         (
             elem_comments,
             ins_closed_fa,
@@ -1351,7 +1393,8 @@ class MaintenanceReportGenerator:
             vidar_fa,
             vidar_fb,
             vidar_fc,
-        ) = measurements
+        ) = measurement_values[:29]
+        data_json = measurement_values[29] if len(measurement_values) > 29 else None
 
         # Helper to format value with unit
         def format_value(value, unit=""):
@@ -1566,6 +1609,118 @@ class MaintenanceReportGenerator:
                 )
             )
             tables.append(vidar_table)
+
+        # HV breaker payloads are stored in data_json. Include these fields in
+        # the standard app PDF even though they are not separate table columns.
+        extra_payload = (
+            _normalize_company_measurements_payload(data_json) if data_json else {}
+        )
+        if extra_payload:
+            hv_rows = [
+                ["ΜΕΤΡΗΣΕΙΣ ΑΝΤΙΣΤΑΣΗΣ ΕΠΑΦΩΝ (μΩ)", "", "", ""],
+                ["Παράμετρος", "Φάση Α", "Φάση Β", "Φάση Γ"],
+            ]
+
+            def phase_values(key):
+                value = extra_payload.get(key)
+                values = _extract_phase_triplet(value)
+                return [v or "-" for v in values]
+
+            raid_values = phase_values("resistance_raid")
+            if any(value != "-" for value in raid_values):
+                hv_rows.append(["Αντίσταση Διαβάσεως (μΩ)", *raid_values])
+
+            timing = extra_payload.get("sync_timing")
+            if isinstance(timing, dict):
+                for key, label in (("open", "O"), ("close", "C"), ("co", "CO")):
+                    values = _extract_phase_triplet(timing.get(key))
+                    if any(v for v in values):
+                        hv_rows.append(
+                            [
+                                f"Ταυτοχρονισμός {label} (ms)",
+                                *[v or "-" for v in values],
+                            ]
+                        )
+
+            contact_az = phase_values("contact_az")
+            contact_ms = phase_values("contact_ms")
+            if any(v != "-" for v in contact_az):
+                hv_rows.append(["Επαφές Α/Ζ (mm)", *contact_az])
+            if any(v != "-" for v in contact_ms):
+                hv_rows.append(["Επαφές Μ/Σ (mm)", *contact_ms])
+
+            amort = extra_payload.get("amort_dist")
+            if isinstance(amort, dict):
+                amort_closed = _extract_phase_triplet(amort.get("closed"))
+                amort_open = _extract_phase_triplet(amort.get("open"))
+                if any(amort_closed):
+                    hv_rows.append(
+                        ["Αμορτισέρ - κλειστός (mm)", *[v or "-" for v in amort_closed]]
+                    )
+                if any(amort_open):
+                    hv_rows.append(
+                        ["Αμορτισέρ - ανοιχτός (mm)", *[v or "-" for v in amort_open]]
+                    )
+
+            oil_or_sf6_rows = []
+            for key, label in (
+                ("oil_condition", "Κατάσταση λαδιού"),
+                ("oil_quantity_l", "Ποσότητα λαδιού (L)"),
+                ("wash_insulators", "Πλύσιμο μονωτήρων"),
+                ("connections_check", "Έλεγχος συνδέσμων"),
+                ("lubrication", "Λίπανση μηχανισμού"),
+                ("sf6_leak_check", "Έλεγχος διαρροών SF6"),
+                ("corrosion_check", "Έλεγχος διάβρωσης"),
+                ("sf6_lubrication", "Λίπανση αρθρώσεων SF6"),
+                ("motor_current_dc", "Ρεύμα κινητήρα DC"),
+                ("spring_charge_time", "Χρόνος τάνυσης ελατηρίου"),
+                ("heater_resistance_check", "Θερμαντική αντίσταση"),
+            ):
+                value = extra_payload.get(key)
+                if isinstance(value, bool):
+                    value = "ΝΑΙ" if value else ""
+                if value is not None and str(value).strip():
+                    oil_or_sf6_rows.append([label, str(value).strip(), "", ""])
+
+            for key, label in (
+                ("oil_changed", "Αλλαγή λαδιών"),
+                ("sf6_refill", "Συμπλήρωση SF6"),
+            ):
+                if extra_payload.get(key) is True or str(
+                    extra_payload.get(key) or ""
+                ).strip().lower() in {"1", "true", "yes", "on"}:
+                    oil_or_sf6_rows.append(
+                        [label, "ΝΑΙ" if key == "sf6_refill" else "ΟΚ", "", ""]
+                    )
+
+            if len(hv_rows) > 2 or oil_or_sf6_rows:
+                hv_data = hv_rows + oil_or_sf6_rows
+                hv_data = self.normalize_table_data(hv_data)
+                hv_table = Table(
+                    hv_data,
+                    colWidths=[55 * mm, 45 * mm, 40 * mm, 40 * mm],
+                )
+                hv_table.setStyle(
+                    TableStyle(
+                        [
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#4472C4")),
+                            ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+                            ("FONTNAME", (0, 0), (-1, 0), self.greek_font),
+                            ("FONTSIZE", (0, 0), (-1, 0), 11),
+                            ("SPAN", (0, 0), (-1, 0)),
+                            ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+                            ("FONTNAME", (0, 0), (-1, -1), self.greek_font),
+                            ("FONTSIZE", (0, 1), (-1, -1), 9),
+                            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                            ("TOPPADDING", (0, 0), (-1, -1), 3),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ]
+                    )
+                )
+                tables.append(hv_table)
 
         return tables
 
@@ -2408,6 +2563,738 @@ def generate_mv_sf6_company_report(
                 word.Quit()
         except Exception:
             pass
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _company_measurement_value_exists(value):
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() != ""
+    if isinstance(value, dict):
+        return any(_company_measurement_value_exists(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_company_measurement_value_exists(v) for v in value)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip() != ""
+
+
+def _normalize_company_measurements_payload(data_json):
+    payload = {}
+    if data_json:
+        try:
+            parsed_payload = json.loads(data_json)
+            if isinstance(parsed_payload, dict):
+                payload = parsed_payload
+        except Exception:
+            payload = {}
+    normalized = dict(payload)
+    for nested_key in ("extra_measurements", "measurements"):
+        nested_payload = normalized.get(nested_key)
+        if isinstance(nested_payload, dict):
+            normalized = {**nested_payload, **normalized}
+    return normalized
+
+
+def _format_company_measurement_value(value):
+    if not _company_measurement_value_exists(value):
+        return "-"
+    return str(value).strip()
+
+
+def _company_checkbox_ok(value):
+    if isinstance(value, bool):
+        return "ΟΚ" if value else ""
+    normalized = str(value or "").strip().casefold()
+    return "ΟΚ" if normalized in {"1", "true", "yes", "on", "ok", "οκ", "ναι"} else ""
+
+
+def _normalize_company_match_text(value):
+    text = unicodedata.normalize("NFD", str(value or "")).casefold()
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    return " ".join(text.split())
+
+
+def _set_company_line_with_label(paragraph, label_text, value_text, *, bold_label=True):
+    paragraph.clear()
+    label_run = paragraph.add_run(label_text)
+    label_run.bold = bold_label
+    if value_text:
+        paragraph.add_run(f" {value_text}")
+
+
+def _is_dotted_placeholder_paragraph(text):
+    normalized = str(text or "").strip()
+    if not normalized:
+        return False
+    cleaned = re.sub(r"\s+", "", normalized)
+    if not cleaned:
+        return False
+    dotted_chars = {".", "…", "·", "·", "_"}
+    return all(char in dotted_chars for char in cleaned)
+
+
+def _trim_hv_comment_tail(paragraphs, start_index, has_comments):
+    tail_indexes = []
+    for idx in range(start_index, len(paragraphs)):
+        text = paragraphs[idx].text or ""
+        if not text.strip() or _is_dotted_placeholder_paragraph(text):
+            tail_indexes.append(idx)
+
+    if not tail_indexes:
+        return
+
+    if has_comments:
+        keep = set()
+    else:
+        dotted_indexes = [
+            idx
+            for idx in tail_indexes
+            if _is_dotted_placeholder_paragraph(paragraphs[idx].text or "")
+        ]
+        keep = {dotted_indexes[0]} if dotted_indexes else set()
+
+    for idx in reversed(tail_indexes):
+        if idx in keep:
+            continue
+        paragraph = paragraphs[idx]
+        parent = paragraph._p.getparent()
+        if parent is not None:
+            parent.remove(paragraph._p)
+
+
+def _trim_empty_paragraphs_before(paragraphs, anchor_index, keep_empty=0):
+    if not (0 <= anchor_index < len(paragraphs)):
+        return
+    empty_indexes = []
+    for idx in range(anchor_index - 1, -1, -1):
+        text = paragraphs[idx].text or ""
+        if text.strip():
+            break
+        empty_indexes.append(idx)
+    if not empty_indexes:
+        return
+    keep_empty = max(0, int(keep_empty))
+    removable = empty_indexes[keep_empty:]
+    for idx in sorted(removable, reverse=True):
+        paragraph = paragraphs[idx]
+        parent = paragraph._p.getparent()
+        if parent is not None:
+            parent.remove(paragraph._p)
+
+
+def _set_hv_responsible_footer(
+    document,
+    comments_paragraph,
+    element_comments,
+    responsible_name,
+    maintenance_date_text,
+):
+    from docx.enum.text import WD_TAB_ALIGNMENT
+    from docx.shared import Cm
+
+    comments_paragraph.clear()
+    comments_label = comments_paragraph.add_run("ΠΑΡΑΤΗΡΗΣΕΙΣ:")
+    comments_label.bold = True
+    if str(element_comments or "").strip():
+        comments_paragraph.add_run(f" {str(element_comments).strip()}")
+
+    comments_paragraph.add_run("\n\n")
+    comments_paragraph.paragraph_format.tab_stops.clear_all()
+    comments_paragraph.paragraph_format.tab_stops.add_tab_stop(
+        Cm(16.5),
+        WD_TAB_ALIGNMENT.RIGHT,
+    )
+    responsible_label = comments_paragraph.add_run("ΥΠΕΥΘΥΝΟΣ ΣΥΝΕΡΓΕΙΟΥ:")
+    responsible_label.bold = True
+    comments_paragraph.add_run("\t")
+    date_label = comments_paragraph.add_run("ΗΜΕΡΟΜΗΝΙΑ:")
+    date_label.bold = True
+    comments_paragraph.add_run(
+        f"\n{responsible_name or '-'}\t{maintenance_date_text or '-'}"
+    )
+
+
+def _extract_phase_triplet(value):
+    if isinstance(value, dict):
+        raw_values = [
+            value.get("phase_a"),
+            value.get("phase_b"),
+            value.get("phase_c"),
+        ]
+    elif isinstance(value, (list, tuple)):
+        raw_values = list(value[:3])
+        while len(raw_values) < 3:
+            raw_values.append(None)
+    else:
+        raw_values = [value, None, None]
+    return [
+        "" if not _company_measurement_value_exists(v) else str(v).strip()
+        for v in raw_values
+    ]
+
+
+def _build_sync_timing_rows(sync_timing):
+    rows = []
+    if not isinstance(sync_timing, dict):
+        return rows
+    for key, label in (("open", "O"), ("close", "C"), ("co", "CO")):
+        values = _extract_phase_triplet(sync_timing.get(key))
+        if not any(_company_measurement_value_exists(v) for v in values):
+            continue
+        rows.append((label, values))
+    return rows
+
+
+def _write_sync_timing_table(table, timing_rows):
+    if len(table.rows) < 2:
+        return
+    while len(table.rows) - 1 < len(timing_rows):
+        table.add_row()
+    for index, (operation_label, phase_values) in enumerate(timing_rows):
+        row = table.rows[index + 1]
+        for col_idx in range(min(3, len(row.cells))):
+            phase_value = phase_values[col_idx] if col_idx < len(phase_values) else ""
+            row.cells[col_idx].text = (
+                f"{operation_label}: {phase_value}" if phase_value else operation_label
+            )
+    for index in range(len(timing_rows), len(table.rows) - 1):
+        row = table.rows[index + 1]
+        for cell in row.cells[:3]:
+            cell.text = ""
+
+
+def _insert_timing_table_after_paragraph(document, paragraph, timing_rows):
+    if not timing_rows or paragraph is None:
+        return None
+    timing_table = document.add_table(rows=1 + len(timing_rows), cols=3)
+    timing_table.style = "Table Grid"
+    timing_table.rows[0].cells[0].text = "Α(ΦΑΣΗ)"
+    timing_table.rows[0].cells[1].text = "Β(ΦΑΣΗ)"
+    timing_table.rows[0].cells[2].text = "C(ΦΑΣΗ)"
+    for row_index, (operation_label, phase_values) in enumerate(timing_rows, start=1):
+        for col_index in range(3):
+            value = phase_values[col_index] if col_index < len(phase_values) else ""
+            timing_table.rows[row_index].cells[col_index].text = (
+                f"{operation_label}: {value}" if value else operation_label
+            )
+    paragraph._p.addnext(timing_table._tbl)
+    return timing_table
+
+
+def _export_company_docx_to_pdf(temp_docx, temp_pdf, output_path, missing_pdf_message):
+    try:
+        import win32com.client
+    except Exception as exc:
+        raise RuntimeError(
+            "Η δημιουργία εταιρικού PDF απαιτεί Microsoft Word και το win32com."
+        ) from exc
+
+    word = None
+    document = None
+    try:
+        word = win32com.client.Dispatch("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
+        document = word.Documents.Open(temp_docx)
+        document.Save()
+        document.ExportAsFixedFormat(temp_pdf, 17)
+        document.Close(False)
+        document = None
+        word.Quit()
+        word = None
+        if not os.path.isfile(temp_pdf):
+            raise RuntimeError(missing_pdf_message)
+        shutil.move(temp_pdf, _fs_path(output_path))
+        try:
+            repair_pdf_access(output_path, normalize_existing=False)
+        except Exception:
+            pass
+        return os.path.abspath(output_path)
+    finally:
+        try:
+            if document is not None:
+                document.Close(False)
+        except Exception:
+            pass
+        try:
+            if word is not None:
+                word.Quit()
+        except Exception:
+            pass
+
+
+def generate_hv_sf6_company_report(
+    conn,
+    maintenance_id,
+    element_id,
+    output_path,
+    template_path=None,
+):
+    """Fill the official HV 150 kV SF6 Word template and export a PDF."""
+    if os.name != "nt":
+        raise RuntimeError(
+            "Η μορφή εταιρικής αναφοράς Word/PDF υποστηρίζεται σε Windows."
+        )
+
+    template_path = template_path or os.path.join(
+        os.path.dirname(__file__),
+        "00_Assitive",
+        "docs",
+        "ΔΕΛΤΙΟ ΣΥΝΤΗΡΗΣΗΣ  ΔΙΑΚΟΠΤΗ SF6 150KV.docx",
+    )
+    if not os.path.isfile(template_path):
+        raise FileNotFoundError(
+            f"Δεν βρέθηκε το πρότυπο εταιρικής αναφοράς:\n{template_path}"
+        )
+
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT
+            COALESCE(NULLIF(me.work_date, ''), m.date_time),
+            s.name,
+            p.name,
+            e.name,
+            e.serial_number,
+            e.model,
+            e.manufacture_year,
+            e.operations_count,
+            em.model_name,
+            em.rated_normal_current_a,
+            em.rated_short_circuit_breaking_current_ka,
+            me.operations_count,
+            me.element_comments,
+            me.data_json
+        FROM maintenance m
+        JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
+        JOIN substations s ON s.id = m.substation_id
+        LEFT JOIN people p ON p.id = m.responsible_id
+        JOIN elements e ON e.id = ?
+        LEFT JOIN element_models em ON em.id = e.element_model_id
+        WHERE m.id = ?
+        """,
+        (element_id, element_id, maintenance_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        raise ValueError("Δεν βρέθηκαν στοιχεία συντήρησης ή διακόπτη.")
+
+    (
+        maintenance_date,
+        substation_name,
+        responsible_name,
+        element_name,
+        serial_number,
+        element_model,
+        manufacture_year,
+        element_operations_count,
+        model_name,
+        rated_current,
+        short_circuit_current,
+        maintenance_operations_count,
+        element_comments,
+        data_json,
+    ) = row
+
+    payload = _normalize_company_measurements_payload(data_json)
+    effective_model = model_name or element_model or "-"
+    maintenance_date_text = "-"
+    if maintenance_date:
+        try:
+            maintenance_date_text = datetime.strptime(
+                str(maintenance_date).strip()[:10],
+                "%Y-%m-%d",
+            ).strftime("%d/%m/%Y")
+        except Exception:
+            maintenance_date_text = str(maintenance_date).strip()
+
+    counter_source = (
+        maintenance_operations_count
+        if _company_measurement_value_exists(maintenance_operations_count)
+        else element_operations_count
+    )
+    counter_text = _format_company_measurement_value(counter_source)
+    rated_current_text = _format_company_measurement_value(rated_current)
+    short_circuit_text = _format_company_measurement_value(short_circuit_current)
+    leak_check_text = str(
+        payload.get("sf6_leak_check")
+        or payload.get("leak_check")
+        or payload.get("sf6_leakage_check")
+        or ""
+    ).strip()
+    wash_text = str(
+        payload.get("wash_insulators") or payload.get("insulators_wash") or ""
+    ).strip()
+    corrosion_text = str(payload.get("corrosion_check") or "").strip()
+    refill_text = "ΝΑΙ" if _company_checkbox_ok(payload.get("sf6_refill")) else ""
+
+    output_path = os.path.abspath(output_path)
+    os.makedirs(_fs_path(os.path.dirname(output_path)), exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="dbsub_hv_sf6_company_")
+    temp_docx = os.path.join(
+        temp_dir,
+        f"hv_sf6_{maintenance_id}_{element_id}_{uuid.uuid4().hex}.docx",
+    )
+    temp_pdf = os.path.join(
+        temp_dir,
+        f"hv_sf6_{maintenance_id}_{element_id}_{uuid.uuid4().hex}.pdf",
+    )
+    shutil.copy2(template_path, temp_docx)
+
+    try:
+        from docx import Document
+
+        document = Document(temp_docx)
+        paragraphs = list(document.paragraphs)
+
+        def _set_paragraph(index, label, value):
+            if 0 <= index < len(paragraphs):
+                _set_company_line_with_label(paragraphs[index], label, value)
+
+        _set_paragraph(2, "ΥΠΟΣΤΑΘΜΟΣ:", substation_name or "-")
+        _set_paragraph(3, "ΗΜΕΡΟΜΗΝΙΑ ΣΥΝΤΗΡΗΣΕΩΣ:", maintenance_date_text)
+        _set_paragraph(4, "ΟΝΟΜΑΣΙΑ ΣΤΟΙΧΕΙΟΥ:", element_name or "-")
+        _set_paragraph(5, "ΣΤΟΙΧΕΙΑ ΔΙΑΚΟΠΤΗ:   ΤΥΠΟΣ:", effective_model)
+        _set_paragraph(6, "\tΑΡΙΘΜΟΣ ΣΕΙΡΑΣ:", serial_number or "-")
+        _set_paragraph(7, "\tΟΝΟΜΑΣΤΙΚΗ ΤΑΣΗ:", "150KV")
+        _set_paragraph(8, "\tΟΝΟΜΑΣΤΙΚΗ ΕΝΤΑΣΗ:", rated_current_text)
+        _set_paragraph(9, "\tΙ ΒΡΑΧ.:", short_circuit_text)
+        _set_paragraph(
+            10,
+            "\tΕΤΟΣ ΚΑΤΑΣΚΕΥΗΣ:",
+            _format_company_measurement_value(manufacture_year),
+        )
+        _set_paragraph(11, "\tΑΡΙΘΜΟΣ ΑΠΑΡΙΘΜΗΤΗ:", counter_text)
+        _set_paragraph(
+            13,
+            "- Λίπανση μηχανισμού αρθρώσεων",
+            _company_checkbox_ok(payload.get("sf6_lubrication")),
+        )
+        _set_paragraph(14, "- Έλεγχος Διαρροών  Sf6", leak_check_text)
+        _set_paragraph(15, "- Συμπλήρωση Sf6", refill_text)
+        _set_paragraph(17, "-Πλύσιμο Μονωτήρων –Έλεγχος Φθοράς", wash_text)
+        _set_paragraph(
+            18,
+            "-Έλεγχος Διάβρωσης Εξωτερικών Μεταλλικών Τμημάτων",
+            corrosion_text,
+        )
+        if len(paragraphs) > 12 and not (paragraphs[12].text or "").strip():
+            parent = paragraphs[12]._p.getparent()
+            if parent is not None:
+                parent.remove(paragraphs[12]._p)
+
+        if len(paragraphs) > 22:
+            has_comments = bool(str(element_comments or "").strip())
+            _trim_empty_paragraphs_before(paragraphs, 22, keep_empty=0)
+            _set_hv_responsible_footer(
+                document,
+                paragraphs[22],
+                element_comments,
+                responsible_name,
+                maintenance_date_text,
+            )
+            _trim_hv_comment_tail(
+                paragraphs,
+                23,
+                has_comments=has_comments,
+            )
+        timing_rows = _build_sync_timing_rows(payload.get("sync_timing"))
+        timing_anchor = next(
+            (
+                paragraph
+                for paragraph in paragraphs
+                if "ταυτοχρονισμ" in _normalize_company_match_text(paragraph.text or "")
+            ),
+            paragraphs[16] if len(paragraphs) > 16 else None,
+        )
+        _insert_timing_table_after_paragraph(
+            document,
+            timing_anchor,
+            timing_rows,
+        )
+
+        resistance_values = _extract_phase_triplet(payload.get("resistance_raid"))
+        if document.tables:
+            resistance_table = document.tables[0]
+            if len(resistance_table.rows) >= 2:
+                for col_index in range(min(3, len(resistance_table.rows[1].cells))):
+                    resistance_table.rows[1].cells[col_index].text = (
+                        resistance_values[col_index] or "-"
+                    )
+
+        document.save(temp_docx)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Αποτυχία συμπλήρωσης πεδίων ΥΤ SF6 με python-docx: {str(exc)}"
+        ) from exc
+
+    try:
+        return _export_company_docx_to_pdf(
+            temp_docx,
+            temp_pdf,
+            output_path,
+            "Το Microsoft Word δεν δημιούργησε το προσωρινό εταιρικό ΥΤ SF6 PDF.",
+        )
+    finally:
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def generate_hv_oil_company_report(
+    conn,
+    maintenance_id,
+    element_id,
+    output_path,
+    template_path=None,
+):
+    """Fill the official HV 150 kV oil-breaker Word template and export a PDF."""
+    if os.name != "nt":
+        raise RuntimeError(
+            "Η μορφή εταιρικής αναφοράς Word/PDF υποστηρίζεται σε Windows."
+        )
+
+    template_path = template_path or os.path.join(
+        os.path.dirname(__file__),
+        "00_Assitive",
+        "docs",
+        "ΔΕΛΤΙΟ ΣΥΝΤΗΡΗΣΗΣ ΔΙΑΚΟΠΤΗ ΛΑΔΙΟΥ 150KV.docx",
+    )
+    if not os.path.isfile(template_path):
+        raise FileNotFoundError(
+            f"Δεν βρέθηκε το πρότυπο εταιρικής αναφοράς:\n{template_path}"
+        )
+
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT
+            COALESCE(NULLIF(me.work_date, ''), m.date_time),
+            s.name,
+            p.name,
+            e.name,
+            e.serial_number,
+            e.model,
+            e.manufacture_year,
+            e.operations_count,
+            em.model_name,
+            em.rated_normal_current_a,
+            em.rated_short_circuit_breaking_current_ka,
+            me.operations_count,
+            me.element_comments,
+            me.data_json
+        FROM maintenance m
+        JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
+        JOIN substations s ON s.id = m.substation_id
+        LEFT JOIN people p ON p.id = m.responsible_id
+        JOIN elements e ON e.id = ?
+        LEFT JOIN element_models em ON em.id = e.element_model_id
+        WHERE m.id = ?
+        """,
+        (element_id, element_id, maintenance_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        raise ValueError("Δεν βρέθηκαν στοιχεία συντήρησης ή διακόπτη.")
+
+    (
+        maintenance_date,
+        substation_name,
+        responsible_name,
+        element_name,
+        serial_number,
+        element_model,
+        manufacture_year,
+        element_operations_count,
+        model_name,
+        rated_current,
+        short_circuit_current,
+        maintenance_operations_count,
+        element_comments,
+        data_json,
+    ) = row
+
+    payload = _normalize_company_measurements_payload(data_json)
+    effective_model = model_name or element_model or "-"
+    maintenance_date_text = "-"
+    if maintenance_date:
+        try:
+            maintenance_date_text = datetime.strptime(
+                str(maintenance_date).strip()[:10],
+                "%Y-%m-%d",
+            ).strftime("%d/%m/%Y")
+        except Exception:
+            maintenance_date_text = str(maintenance_date).strip()
+
+    counter_source = (
+        maintenance_operations_count
+        if _company_measurement_value_exists(maintenance_operations_count)
+        else element_operations_count
+    )
+    counter_text = _format_company_measurement_value(counter_source)
+    rated_current_text = _format_company_measurement_value(rated_current)
+    short_circuit_text = _format_company_measurement_value(short_circuit_current)
+
+    output_path = os.path.abspath(output_path)
+    os.makedirs(_fs_path(os.path.dirname(output_path)), exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="dbsub_hv_oil_company_")
+    temp_docx = os.path.join(
+        temp_dir,
+        f"hv_oil_{maintenance_id}_{element_id}_{uuid.uuid4().hex}.docx",
+    )
+    temp_pdf = os.path.join(
+        temp_dir,
+        f"hv_oil_{maintenance_id}_{element_id}_{uuid.uuid4().hex}.pdf",
+    )
+    shutil.copy2(template_path, temp_docx)
+
+    try:
+        from docx import Document
+        from docx.shared import Cm
+
+        document = Document(temp_docx)
+        paragraphs = list(document.paragraphs)
+        top_date_paragraph = paragraphs[3] if len(paragraphs) > 3 else None
+
+        def _set_paragraph(index, label, value):
+            if 0 <= index < len(paragraphs):
+                _set_company_line_with_label(paragraphs[index], label, value)
+
+        _set_paragraph(2, "ΥΠΟΣΤΑΘΜΟΣ:", substation_name or "-")
+        _set_paragraph(4, "ΟΝΟΜΑΣΙΑ ΣΤΟΙΧΕΙΟΥ:", element_name or "-")
+        _set_paragraph(5, "ΣΤΟΙΧΕΙΑ ΔΙΑΚΟΠΤΗ:   ΤΥΠΟΣ:", effective_model)
+        _set_paragraph(6, "\tΑΡΙΘΜΟΣ ΣΕΙΡΑΣ:", serial_number or "-")
+        _set_paragraph(7, "\tΟΝΟΜΑΣΤΙΚΗ ΤΑΣΗ:", "150KV")
+        _set_paragraph(8, "\tΟΝΟΜΑΣΤΙΚΗ ΕΝΤΑΣΗ:", rated_current_text)
+        _set_paragraph(9, "\tΙ ΒΡΑΧ.:", short_circuit_text)
+        _set_paragraph(
+            10,
+            "\tΕΤΟΣ ΚΑΤΑΣΚΕΥΗΣ:",
+            _format_company_measurement_value(manufacture_year),
+        )
+        _set_paragraph(11, "\tΑΡΙΘΜΟΣ ΑΠΑΡΙΘΜΗΤΗ:", counter_text)
+        _set_paragraph(
+            13, "- ΚΑΤΑΣΤΑΣΗ ΛΑΔΙΟΥ", str(payload.get("oil_condition") or "").strip()
+        )
+        _set_paragraph(
+            14, "- ΑΛΛΑΓΗ ΛΑΔΙΩΝ", _company_checkbox_ok(payload.get("oil_changed"))
+        )
+        _set_paragraph(
+            16,
+            "-Πλύσιμο Μονωτήρων - Έλεγχος Φθορών",
+            str(payload.get("wash_insulators") or "").strip(),
+        )
+        _set_paragraph(
+            17,
+            "-Ελεγχος συνδεσμων, κεφαλων, πειρων,",
+            _company_checkbox_ok(payload.get("connections_check")),
+        )
+        _set_paragraph(
+            18, "-Λιπανση Μηχανισμου", _company_checkbox_ok(payload.get("lubrication"))
+        )
+        _set_paragraph(19, "-Μετρηση Αντιστασης Διαβασεως (Μω)", "")
+
+        if len(paragraphs) > 12 and not (paragraphs[12].text or "").strip():
+            parent = paragraphs[12]._p.getparent()
+            if parent is not None:
+                parent.remove(paragraphs[12]._p)
+
+        if len(paragraphs) > 27:
+            has_comments = bool(str(element_comments or "").strip())
+            _trim_empty_paragraphs_before(paragraphs, 27, keep_empty=0)
+            _set_hv_responsible_footer(
+                document,
+                paragraphs[27],
+                element_comments,
+                responsible_name,
+                maintenance_date_text,
+            )
+            _trim_hv_comment_tail(
+                paragraphs,
+                28,
+                has_comments=has_comments,
+            )
+
+        resistance_values = _extract_phase_triplet(payload.get("resistance_raid"))
+        if len(document.tables) >= 1:
+            resistance_table = document.tables[0]
+            if len(resistance_table.rows) >= 2:
+                for col_index in range(min(3, len(resistance_table.rows[1].cells))):
+                    resistance_table.rows[1].cells[col_index].text = (
+                        resistance_values[col_index] or "-"
+                    )
+
+        contact_az = _extract_phase_triplet(payload.get("contact_az"))
+        contact_ms = _extract_phase_triplet(payload.get("contact_ms"))
+        if len(document.tables) >= 2 and len(document.tables[1].rows) >= 2:
+            contact_table = document.tables[1]
+            while len(contact_table.columns) < 4:
+                contact_table.add_column(Cm(2.6))
+            for idx in range(3):
+                contact_table.rows[0].cells[idx + 1].text = contact_az[idx] or "-"
+                contact_table.rows[1].cells[idx + 1].text = contact_ms[idx] or "-"
+            contact_table.rows[0].cells[0].text = "Α/Ζ"
+            contact_table.rows[1].cells[0].text = "Μ/Σ"
+
+        amort_payload = payload.get("amort_dist")
+        amort_closed = _extract_phase_triplet(
+            amort_payload.get("closed") if isinstance(amort_payload, dict) else None
+        )
+        amort_open = _extract_phase_triplet(
+            amort_payload.get("open") if isinstance(amort_payload, dict) else None
+        )
+        if len(document.tables) >= 3 and len(document.tables[2].rows) >= 2:
+            amort_table = document.tables[2]
+            for idx in range(3):
+                cell_lines = []
+                if amort_closed[idx]:
+                    cell_lines.append(f"Κλειστός: {amort_closed[idx]}")
+                if amort_open[idx]:
+                    cell_lines.append(f"Ανοιχτός: {amort_open[idx]}")
+                amort_table.rows[1].cells[idx].text = "\n".join(cell_lines)
+
+        timing_rows = _build_sync_timing_rows(payload.get("sync_timing"))
+        timing_anchor = next(
+            (
+                paragraph
+                for paragraph in paragraphs
+                if "ταυτοχρονισμ" in _normalize_company_match_text(paragraph.text or "")
+            ),
+            paragraphs[15] if len(paragraphs) > 15 else None,
+        )
+        _insert_timing_table_after_paragraph(
+            document,
+            timing_anchor,
+            timing_rows,
+        )
+
+        if top_date_paragraph is not None:
+            parent = top_date_paragraph._p.getparent()
+            if parent is not None:
+                parent.remove(top_date_paragraph._p)
+
+        document.save(temp_docx)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Αποτυχία συμπλήρωσης πεδίων ΥΤ λαδιού με python-docx: {str(exc)}"
+        ) from exc
+
+    try:
+        return _export_company_docx_to_pdf(
+            temp_docx,
+            temp_pdf,
+            output_path,
+            "Το Microsoft Word δεν δημιούργησε το προσωρινό εταιρικό ΥΤ λαδιού PDF.",
+        )
+    finally:
         try:
             shutil.rmtree(temp_dir, ignore_errors=True)
         except Exception:

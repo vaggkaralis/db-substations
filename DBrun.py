@@ -4567,6 +4567,20 @@ class SubstationApp(App):
             "parse_pdf_file": parse_pdf_file,
             "show_message_popup": show_message_popup,
         }
+        target_maintenance_id = getattr(
+            self,
+            "_active_maintenance_editor_id",
+            None,
+        )
+        original_import = ui["parse_pdf_file"]
+
+        def _parse_pdf_with_context(path):
+            payload = original_import(path)
+            if isinstance(payload, dict) and target_maintenance_id:
+                payload["_target_maintenance_id"] = int(target_maintenance_id)
+            return payload
+
+        ui["parse_pdf_file"] = _parse_pdf_with_context
         return _m(self, ui, file_path)
 
     def _normalize_text(self, value: str) -> str:
@@ -11893,9 +11907,25 @@ class SubstationApp(App):
         cursor.execute(
             f"""
             SELECT m.id, m.substation_id, s.name, m.date_time, m.name, m.maintenance_type,
-                   m.overall_comments, m.user_name, e.name, me.element_comments
+                   m.overall_comments,
+                   COALESCE(
+                       NULLIF(TRIM(resp_by_id.name), ''),
+                       NULLIF(TRIM(resp_by_role.name), ''),
+                       NULLIF(TRIM(m.user_name), ''),
+                       '-'
+                   ) AS resolved_responsible_name,
+                   e.name, me.element_comments
             FROM maintenance m
             JOIN substations s ON s.id = m.substation_id
+            LEFT JOIN people resp_by_id ON resp_by_id.id = m.responsible_id
+            LEFT JOIN people resp_by_role
+                ON resp_by_role.id = (
+                    SELECT mp.person_id
+                    FROM maintenance_people mp
+                    WHERE mp.maintenance_id = m.id AND mp.role = 'responsible'
+                    ORDER BY mp.id
+                    LIMIT 1
+                )
             LEFT JOIN maintenance_elements me ON me.maintenance_id = m.id
             LEFT JOIN elements e ON e.id = me.element_id
             WHERE m.substation_id IN ({placeholders})
@@ -11905,7 +11935,7 @@ class SubstationApp(App):
         )
         detail_rows = cursor.fetchall() or []
 
-        details = []
+        grouped_details = {}
         for (
             maintenance_id,
             substation_id,
@@ -11914,7 +11944,7 @@ class SubstationApp(App):
             maintenance_name,
             maintenance_type,
             overall_comments,
-            user_name,
+            responsible_name,
             element_name,
             element_comments,
         ) in detail_rows:
@@ -11927,20 +11957,40 @@ class SubstationApp(App):
                 if overall_comments and str(overall_comments).strip()
                 else "-"
             )
-            details.append(
-                {
+            group = grouped_details.get(maintenance_id)
+            if group is None:
+                group = {
                     "maintenance_id": maintenance_id,
                     "substation_id": substation_id,
                     "substation_name": substation_name or "-",
                     "substation_rank": rank_by_substation_id.get(substation_id, 9999),
                     "date": self._format_maintenance_date(date_time) or "-",
                     "date_raw": date_time or "",
-                    "element_name": element_name or "-",
                     "event_title": maintenance_name or "-",
-                    "description": description,
-                    "operator": user_name or "-",
+                    "operator": responsible_name or "-",
+                    "_element_names": [],
+                    "_descriptions": [],
                 }
+                grouped_details[maintenance_id] = group
+
+            element_label = str(element_name or "").strip()
+            if element_label and element_label not in group["_element_names"]:
+                group["_element_names"].append(element_label)
+
+            description_label = str(description or "").strip()
+            if description_label and description_label != "-":
+                if description_label not in group["_descriptions"]:
+                    group["_descriptions"].append(description_label)
+
+        details = []
+        for group in grouped_details.values():
+            description_values = group.pop("_descriptions", [])
+            element_values = group.pop("_element_names", [])
+            group["element_name"] = ", ".join(element_values) if element_values else "-"
+            group["description"] = (
+                "\n\n".join(description_values) if description_values else "-"
             )
+            details.append(group)
 
         details.sort(key=lambda item: str(item.get("date_raw", "")), reverse=True)
         details.sort(
@@ -12095,29 +12145,77 @@ class SubstationApp(App):
         summary_matrix.bind(minimum_height=summary_matrix.setter("height"))
 
         matrix_entries = list(top_substations[:15])
+        details_by_substation = {}
+        for detail_row in details:
+            substation_id = detail_row.get("substation_id")
+            if substation_id is None:
+                continue
+            details_by_substation.setdefault(substation_id, []).append(detail_row)
+        summary_by_substation_id = {
+            row.get("substation_id"): row
+            for row in matrix_entries
+            if row.get("substation_id") is not None
+        }
+        selected_state = {
+            "substation_id": (
+                matrix_entries[0].get("substation_id") if matrix_entries else None
+            )
+        }
+        summary_buttons = []
+        default_button_color = (0.12, 0.24, 0.43, 1)
+        selected_button_color = (0.79, 0.89, 1.0, 1)
+
+        def _attach_summary_button_background(button, rgba):
+            try:
+                from kivy.graphics import Color, Rectangle
+
+                with button.canvas.before:
+                    button._summary_bg_color = Color(*rgba)
+                    button._summary_bg_rect = Rectangle(
+                        pos=button.pos, size=button.size
+                    )
+
+                def _sync_bg(instance, _value):
+                    if hasattr(instance, "_summary_bg_rect"):
+                        instance._summary_bg_rect.pos = instance.pos
+                        instance._summary_bg_rect.size = instance.size
+
+                button.bind(pos=_sync_bg, size=_sync_bg)
+            except Exception:
+                pass
+
         for row_idx in range(3):
             for col_idx in range(5):
                 entry_idx = (row_idx * 5) + col_idx
                 if entry_idx < len(matrix_entries):
                     row = matrix_entries[entry_idx]
+                    substation_id = row.get("substation_id")
                     cell_text = (
-                        f"[b]{row.get('rank', '-')}.[/b] "
+                        f"{row.get('rank', '-')}. "
                         f"{row.get('substation_name', '-')}\n"
                         f"Βλάβες: {row.get('failures_count', 0)}"
                     )
-                else:
-                    cell_text = ""
-                cell = Label(
-                    text=cell_text,
-                    markup=True,
-                    halign="left",
-                    valign="middle",
-                )
-                cell.bind(
-                    size=lambda instance, value: setattr(
-                        instance, "text_size", (max(0, value[0] - 8), value[1])
+                    cell = Button(
+                        text=cell_text,
+                        halign="left",
+                        valign="middle",
+                        background_normal="",
+                        background_down="",
+                        background_disabled_normal="",
+                        background_color=(0, 0, 0, 0),
                     )
-                )
+                    _attach_summary_button_background(cell, default_button_color)
+                    cell.bind(
+                        size=lambda instance, value: setattr(
+                            instance, "text_size", (max(0, value[0] - 8), value[1])
+                        )
+                    )
+                    if substation_id is not None:
+                        cell._default_bg_color = default_button_color
+                        cell._selected_bg_color = selected_button_color
+                        summary_buttons.append((cell, substation_id))
+                else:
+                    cell = Label(text="")
                 summary_matrix.add_widget(cell)
 
         main_layout.add_widget(summary_matrix)
@@ -12141,6 +12239,20 @@ class SubstationApp(App):
         )
         main_layout.add_widget(summary_total)
 
+        selected_substation_label = Label(
+            text="",
+            size_hint_y=None,
+            height=28,
+            halign="left",
+            valign="middle",
+        )
+        selected_substation_label.bind(
+            size=lambda instance, value: setattr(
+                instance, "text_size", (value[0], value[1])
+            )
+        )
+        main_layout.add_widget(selected_substation_label)
+
         header_row = BoxLayout(size_hint_y=None, height=34, spacing=6)
 
         def _make_header_cell(text, size_hint_x):
@@ -12154,12 +12266,13 @@ class SubstationApp(App):
             )
             return lbl
 
-        header_row.add_widget(_make_header_cell("Υποσταθμός", 0.11))
+        header_row.add_widget(_make_header_cell("Υποσταθμός", 0.10))
         header_row.add_widget(_make_header_cell("Ημερομηνία", 0.07))
-        header_row.add_widget(_make_header_cell("Στοιχείο", 0.08))
+        header_row.add_widget(_make_header_cell("Στοιχείο", 0.09))
         header_row.add_widget(_make_header_cell("Τίτλος", 0.09))
-        header_row.add_widget(_make_header_cell("Περιγραφή Βλάβης", 0.56))
-        header_row.add_widget(_make_header_cell("Υπεύθυνος", 0.09))
+        header_row.add_widget(_make_header_cell("Περιγραφή Βλάβης", 0.48))
+        header_row.add_widget(_make_header_cell("Υπεύθυνος", 0.11))
+        header_row.add_widget(_make_header_cell("Ανάλυση", 0.06))
         main_layout.add_widget(header_row)
 
         scroll = ScrollView(bar_width=10, scroll_type=["bars", "content"])
@@ -12174,23 +12287,48 @@ class SubstationApp(App):
                 halign="left",
                 valign="top",
             )
+            lbl._content_height = 24
+            lbl._lock_row_height = False
+
+            def _update_text_width(instance, value):
+                instance.text_size = (max(0, value - 8), None)
+
+            def _update_content_height(instance, value):
+                instance._content_height = max(24, value[1] + 8)
+                if not getattr(instance, "_lock_row_height", False):
+                    instance.height = instance._content_height
+
             lbl.bind(
-                width=lambda instance, value: setattr(
-                    instance, "text_size", (max(0, value - 8), None)
-                ),
-                texture_size=lambda instance, value: setattr(
-                    instance, "height", max(24, value[1] + 8)
-                ),
+                width=_update_text_width,
+                texture_size=_update_content_height,
             )
+            _update_text_width(lbl, lbl.width)
             return lbl
 
         def _sync_row_height(row_widget, labels):
             def _sync(*_args):
+                content_height = max(
+                    (
+                        max(
+                            getattr(label, "_content_height", 24),
+                            getattr(label, "height", 24),
+                        )
+                        for label in labels
+                    ),
+                    default=30,
+                )
                 row_widget.height = max(
                     36,
-                    max((getattr(label, "height", 0) for label in labels), default=30)
-                    + 4,
+                    content_height + 4,
                 )
+                target_cell_height = max(24, row_widget.height - 4)
+                for label in labels:
+                    label._lock_row_height = True
+                    label.height = target_cell_height
+                    label.text_size = (
+                        max(0, getattr(label, "width", 0) - 8),
+                        max(0, target_cell_height - 8),
+                    )
 
             for label in labels:
                 label.bind(height=_sync, texture_size=_sync)
@@ -12215,38 +12353,136 @@ class SubstationApp(App):
             except Exception:
                 pass
 
-        for row_idx, row in enumerate(details):
-            row_layout = BoxLayout(size_hint_y=None, spacing=6, padding=(0, 2))
-            background_rgba = (
-                (0.95, 0.96, 0.98, 1) if row_idx % 2 == 0 else (1, 1, 1, 1)
-            )
-            _apply_row_background(row_layout, background_rgba)
-            c_sub = _make_data_cell(row.get("substation_name", "-"), 0.11)
-            c_date = _make_data_cell(row.get("date", "-"), 0.07)
-            c_elem = _make_data_cell(row.get("element_name", "-"), 0.08)
-            c_title = _make_data_cell(row.get("event_title", "-"), 0.09)
-            c_desc = _make_data_cell(row.get("description", "-"), 0.56)
-            c_op = _make_data_cell(row.get("operator", "-"), 0.09)
-            row_layout.add_widget(c_sub)
-            row_layout.add_widget(c_date)
-            row_layout.add_widget(c_elem)
-            row_layout.add_widget(c_title)
-            row_layout.add_widget(c_desc)
-            row_layout.add_widget(c_op)
-            _sync_row_height(row_layout, [c_sub, c_date, c_elem, c_title, c_desc, c_op])
-            rows_layout.add_widget(row_layout)
+        def _truncate_failure_description(text, max_chars=260):
+            full_text = str(text or "-").strip() or "-"
+            normalized = " ".join(full_text.split())
+            if len(normalized) <= max_chars:
+                return normalized, False
+            return f"{normalized[: max_chars - 1].rstrip()}…", True
 
-        if not details:
-            rows_layout.add_widget(
-                Label(
-                    text=S["MESSAGES"].get(
-                        "SUBSTATIONS_TOP_FAILURES_EMPTY_DETAILS",
-                        "Δεν υπάρχουν διαθέσιμες αναλυτικές εγγραφές βλαβών.",
-                    ),
-                    size_hint_y=None,
-                    height=36,
-                )
+        def _show_full_failure_description(row_data):
+            popup = Popup(
+                title="Ανάλυση Περιγραφής Βλάβης",
+                size_hint=(0.9, 0.8),
             )
+            self._bind_popup_auto_cleanup(popup, deep=False)
+            content = BoxLayout(orientation="vertical", spacing=8, padding=8)
+            scroll = ScrollView(bar_width=10, scroll_type=["bars", "content"])
+            full_text_lbl = Label(
+                text=str(row_data.get("description") or "-"),
+                size_hint_y=None,
+                halign="left",
+                valign="top",
+            )
+            full_text_lbl.bind(
+                width=lambda instance, value: setattr(
+                    instance, "text_size", (max(0, value - 8), None)
+                ),
+                texture_size=lambda instance, value: setattr(
+                    instance, "height", max(40, value[1] + 8)
+                ),
+            )
+            scroll.add_widget(full_text_lbl)
+            content.add_widget(scroll)
+            close_detail_btn = Button(
+                text=S["BUTTONS"].get("CLOSE", "Κλείσιμο"),
+                size_hint_y=None,
+                height=40,
+            )
+            close_detail_btn.bind(on_press=popup.dismiss)
+            content.add_widget(close_detail_btn)
+            popup.content = content
+            popup.open()
+
+        def _refresh_summary_button_styles():
+            selected_substation_id = selected_state.get("substation_id")
+            for button, substation_id in summary_buttons:
+                target_rgba = (
+                    getattr(button, "_selected_bg_color", selected_button_color)
+                    if substation_id == selected_substation_id
+                    else getattr(button, "_default_bg_color", default_button_color)
+                )
+                button.state = "normal"
+                if hasattr(button, "_summary_bg_color"):
+                    button._summary_bg_color.rgba = target_rgba
+
+        def _render_details_for_selected_substation():
+            selected_substation_id = selected_state.get("substation_id")
+            selected_summary = (
+                summary_by_substation_id.get(selected_substation_id) or {}
+            )
+            selected_name = selected_summary.get("substation_name", "-")
+            selected_count = selected_summary.get("failures_count", 0)
+            selected_substation_label.text = (
+                f"Εμφάνιση βλαβών για: {selected_name} ({selected_count})"
+            )
+            selected_details = details_by_substation.get(selected_substation_id) or []
+            rows_layout.clear_widgets()
+            for row_idx, row in enumerate(selected_details):
+                row_layout = BoxLayout(size_hint_y=None, spacing=6, padding=(0, 2))
+                background_rgba = (
+                    (0.95, 0.96, 0.98, 1) if row_idx % 2 == 0 else (1, 1, 1, 1)
+                )
+                _apply_row_background(row_layout, background_rgba)
+                c_sub = _make_data_cell(row.get("substation_name", "-"), 0.10)
+                c_date = _make_data_cell(row.get("date", "-"), 0.07)
+                c_elem = _make_data_cell(row.get("element_name", "-"), 0.09)
+                c_title = _make_data_cell(row.get("event_title", "-"), 0.09)
+                desc_text, is_desc_truncated = _truncate_failure_description(
+                    row.get("description", "-")
+                )
+                c_desc = _make_data_cell(desc_text, 0.48)
+                c_op = _make_data_cell(row.get("operator", "-"), 0.11)
+                if is_desc_truncated:
+                    c_expand = Button(
+                        text="Περισσότερα",
+                        size_hint_x=0.06,
+                        size_hint_y=None,
+                        height=30,
+                    )
+                    c_expand.bind(
+                        on_press=lambda _btn, row_data=row: (
+                            _show_full_failure_description(row_data)
+                        )
+                    )
+                else:
+                    c_expand = _make_data_cell("-", 0.06)
+                row_layout.add_widget(c_sub)
+                row_layout.add_widget(c_date)
+                row_layout.add_widget(c_elem)
+                row_layout.add_widget(c_title)
+                row_layout.add_widget(c_desc)
+                row_layout.add_widget(c_op)
+                row_layout.add_widget(c_expand)
+                _sync_row_height(
+                    row_layout, [c_sub, c_date, c_elem, c_title, c_desc, c_op]
+                )
+                rows_layout.add_widget(row_layout)
+
+            if not selected_details:
+                rows_layout.add_widget(
+                    Label(
+                        text=S["MESSAGES"].get(
+                            "SUBSTATIONS_TOP_FAILURES_EMPTY_DETAILS",
+                            "Δεν υπάρχουν διαθέσιμες αναλυτικές εγγραφές βλαβών.",
+                        ),
+                        size_hint_y=None,
+                        height=36,
+                    )
+                )
+
+        def _select_substation(substation_id):
+            selected_state["substation_id"] = substation_id
+            _refresh_summary_button_styles()
+            _render_details_for_selected_substation()
+
+        for button, substation_id in summary_buttons:
+            button.bind(
+                on_release=lambda _btn, sid=substation_id: _select_substation(sid)
+            )
+
+        _refresh_summary_button_styles()
+        _render_details_for_selected_substation()
 
         scroll.add_widget(rows_layout)
         main_layout.add_widget(scroll)
@@ -15092,18 +15328,29 @@ class SubstationApp(App):
             return True
 
         try:
-            from sync_service import resolve_sync_root
+            from sync_service import resolve_local_sync_tracker_path, resolve_sync_root
 
             sync_root = resolve_sync_root(self.db_path)
             pending_dir = os.path.join(sync_root, "inbox", "pending")
             if os.path.isdir(pending_dir):
+                local_tracker = {}
+                local_tracker_path = resolve_local_sync_tracker_path(sync_root)
+                try:
+                    if os.path.isfile(local_tracker_path):
+                        with open(local_tracker_path, "r", encoding="utf-8") as fh:
+                            loaded_local = json.load(fh)
+                            if isinstance(loaded_local, dict):
+                                local_tracker = loaded_local
+                except Exception:
+                    local_tracker = {}
+
                 pending_names = []
                 for name in os.listdir(pending_dir):
                     path = os.path.join(pending_dir, name)
                     if os.path.isfile(path) and name.lower().endswith(
                         (".json", ".jsonl")
                     ):
-                        pending_names.append(name)
+                        pending_names.append((name, path))
 
                 if pending_names:
                     tracker = {}
@@ -15120,8 +15367,36 @@ class SubstationApp(App):
                         tracker = {}
 
                     # A file is actionable when it is new/untracked or was
-                    # previously marked as conflict/pending.
-                    for name in pending_names:
+                    # previously marked as conflict/pending. Also treat files
+                    # with changed fingerprint as actionable even when the
+                    # filename already exists in tracker state.
+                    for name, path in pending_names:
+                        local_info = (
+                            local_tracker.get(name)
+                            if isinstance(local_tracker, dict)
+                            else None
+                        )
+                        try:
+                            stat = os.stat(path)
+                            file_size = int(stat.st_size)
+                            file_mtime_ns = int(
+                                getattr(
+                                    stat,
+                                    "st_mtime_ns",
+                                    int(stat.st_mtime * 1_000_000_000),
+                                )
+                            )
+                        except OSError:
+                            return True
+
+                        if not isinstance(local_info, dict):
+                            return True
+                        if (
+                            local_info.get("size") != file_size
+                            or local_info.get("mtime_ns") != file_mtime_ns
+                        ):
+                            return True
+
                         info = tracker.get(name) if isinstance(tracker, dict) else None
                         status = str((info or {}).get("status") or "").strip().lower()
                         if not status:
@@ -18501,6 +18776,144 @@ class SubstationApp(App):
         popup.open()
         return True
 
+    def _show_registered_conflict_exceptions_popup(
+        self, substation_id, substation_name, parent_popup=None
+    ):
+        from kivy.clock import Clock
+        from kivy.uix.boxlayout import BoxLayout
+        from kivy.uix.button import Button
+        from kivy.uix.label import Label
+        from kivy.uix.popup import Popup
+        from kivy.uix.scrollview import ScrollView
+        from reports import show_confirm
+        from substation_conflicts import (
+            get_substation_conflict_exception_details,
+            remove_substation_conflict_exception,
+        )
+
+        details = get_substation_conflict_exception_details(self.conn, substation_id)
+        if not details:
+            return False
+
+        popup = Popup(
+            title=f"Αναγνωρισμένες Εξαιρέσεις - {substation_name or ''}",
+            size_hint=(0.92, 0.72),
+        )
+        if parent_popup is not None:
+            popup._dbs_origin_popup = parent_popup
+
+        content = BoxLayout(orientation="vertical", padding=10, spacing=8)
+        scroll = ScrollView(bar_width=10, scroll_type=["bars", "content"])
+        rows = BoxLayout(
+            orientation="vertical",
+            size_hint_y=None,
+            spacing=8,
+            padding=4,
+        )
+        rows.bind(minimum_height=rows.setter("height"))
+
+        def _refresh_summary():
+            popup.dismiss()
+            if parent_popup is not None:
+                parent_popup.dismiss()
+            Clock.schedule_once(
+                lambda _dt: self.show_substation_element_summary(
+                    substation_id,
+                    substation_name,
+                    None,
+                ),
+                0,
+            )
+
+        for exception_data in details:
+            message = (
+                exception_data.get("message", "")
+                or exception_data.get("issue_type", "")
+                or "Εξαίρεση"
+            )
+            created_at = exception_data.get("created_at", "")
+            row = BoxLayout(size_hint_y=None, height=100, spacing=8)
+            label = Label(
+                text=f"{message}"
+                + (f"\nΗμερομηνία Ορισμού: {created_at}" if created_at else ""),
+                markup=True,
+                halign="left",
+                valign="top",
+                size_hint_x=0.72,
+            )
+            label.bind(
+                size=lambda inst, _val: setattr(
+                    inst,
+                    "text_size",
+                    (max(10, inst.width - 8), None),
+                )
+            )
+            label.bind(
+                texture_size=lambda inst, _val, current_row=row: setattr(
+                    current_row,
+                    "height",
+                    max(100, inst.texture_size[1] + 16),
+                )
+            )
+            remove_btn = Button(
+                text="Αφαίρεση",
+                size_hint_x=0.28,
+                color=(1, 0.35, 0.35, 1),
+            )
+
+            def _confirm_remove(
+                _btn,
+                exception_key=exception_data.get("issue_key", ""),
+                exception_message=message,
+            ):
+                if not exception_key:
+                    return
+
+                def _remove():
+                    remove_substation_conflict_exception(
+                        self.conn,
+                        substation_id,
+                        exception_key,
+                    )
+                    self._append_change_log(
+                        "delete",
+                        "substation_conflict_exceptions",
+                        {
+                            "substation_id": int(substation_id),
+                            "issue_key": str(exception_key),
+                            "message": str(exception_message),
+                        },
+                    )
+                    _refresh_summary()
+
+                show_confirm(
+                    "Επιβεβαίωση Αφαίρεσης",
+                    f"Θέλετε να αφαιρέσετε την αναγνωρισμένη εξαίρεση;\n\n{exception_message}",
+                    yes_callback=_remove,
+                    yes_text="ΝΑΙ",
+                    no_text="ΟΧΙ",
+                    yes_color=(1, 0, 0, 1),
+                    size_hint=(0.72, 0.42),
+                )
+
+            remove_btn.bind(on_press=_confirm_remove)
+            row.add_widget(label)
+            row.add_widget(remove_btn)
+            rows.add_widget(row)
+
+        scroll.add_widget(rows)
+        content.add_widget(scroll)
+        close_btn = Button(
+            text=S["BUTTONS"]["CLOSE"],
+            size_hint_y=None,
+            height=42,
+        )
+        close_btn.bind(on_press=popup.dismiss)
+        content.add_widget(close_btn)
+        popup.content = content
+        popup.open()
+        return True
+
     def show_substation_element_summary(
         self, substation_id, substation_name, parent_popup
     ):
@@ -18885,6 +19298,7 @@ class SubstationApp(App):
         else:
             summary_lines.append("    - Δεν βρέθηκαν προειδοποιήσεις.")
 
+        registered_exception_details = []
         summary_lines.extend(["", "[b]Εξαιρέσεις Υποσταθμού:[/b]"])
         try:
             from substation_conflicts import (
@@ -18897,6 +19311,7 @@ class SubstationApp(App):
             conflict_exception_details = get_substation_conflict_exception_details(
                 self.conn, substation_id
             )
+            registered_exception_details = conflict_exception_details
             if conflict_exception_details:
                 has_exceptions = True
                 summary_lines.append(
@@ -18967,7 +19382,7 @@ class SubstationApp(App):
         if conflict_issues:
             resolve_conflicts_btn = Button(
                 text="Επίλυση / Εξαιρέσεις Προβλημάτων",
-                size_hint_x=0.65,
+                size_hint_x=0.45,
             )
             resolve_conflicts_btn.bind(
                 on_press=lambda _btn: self._show_substation_conflict_popup(
@@ -18977,9 +19392,25 @@ class SubstationApp(App):
                 )
             )
             actions.add_widget(resolve_conflicts_btn)
+        if registered_exception_details:
+            remove_exceptions_btn = Button(
+                text="Αφαίρεση Εξαιρέσεων",
+                size_hint_x=0.35,
+            )
+            remove_exceptions_btn.bind(
+                on_press=lambda _btn: self._show_registered_conflict_exceptions_popup(
+                    substation_id,
+                    substation_name,
+                    popup,
+                )
+            )
+            actions.add_widget(remove_exceptions_btn)
+        action_count = int(bool(conflict_issues)) + int(
+            bool(registered_exception_details)
+        )
         close_btn = Button(
             text=S["BUTTONS"]["CLOSE"],
-            size_hint_x=0.35 if conflict_issues else 1.0,
+            size_hint_x=0.20 if action_count else 1.0,
         )
         close_btn.bind(on_press=popup.dismiss)
         actions.add_widget(close_btn)
@@ -20090,6 +20521,10 @@ class SubstationApp(App):
         parent_was_dismissed = bool(parent_popup)
         if parent_popup:
             parent_popup.dismiss()
+
+        self._active_maintenance_editor_id = (
+            int(maintenance_id) if maintenance_id else None
+        )
 
         # Get list of substations
         c = self.conn.cursor()
@@ -26361,6 +26796,10 @@ class SubstationApp(App):
             self.conn.commit()
             post_save_element_ids = [elem_id for elem_id, _widgets in selected_elements]
             post_save_attachment_paths = list(staged_attachment_paths)
+            copy_pdf_to_all_folders = bool(
+                isinstance(prefill_data, dict)
+                and prefill_data.get("_copy_pdf_to_all_maintenance_folders")
+            )
 
             def _finish_maintenance_post_save():
                 worker_conn = None
@@ -26383,6 +26822,7 @@ class SubstationApp(App):
                         element_ids=post_save_element_ids,
                         attachment_paths=post_save_attachment_paths,
                         db_path=self.db_path,
+                        copy_to_all_instance_folders=copy_pdf_to_all_folders,
                     )
                     primary_media_folder = folder_result.get("primary_media_folder")
                     if primary_media_folder:
@@ -26980,6 +27420,14 @@ class SubstationApp(App):
 
         if current_maintenance_id:
             normalized_current_dt = str(current_maintenance_datetime or "").strip()
+            if not normalized_current_dt:
+                cursor.execute(
+                    "SELECT date_time FROM maintenance WHERE id=?",
+                    (current_maintenance_id,),
+                )
+                current_row = cursor.fetchone()
+                if current_row:
+                    normalized_current_dt = str(current_row[0] or "").strip()
             if normalized_current_dt:
                 query += """
                   AND (
@@ -27006,7 +27454,7 @@ class SubstationApp(App):
             elem_id = row[0]
             if elem_id in snapshot_map:
                 continue
-            snapshot_map[elem_id] = {
+            snapshot = {
                 "date_time": row[1],
                 "maintenance_id": row[2],
                 "elem_type": row[3],
@@ -27043,6 +27491,12 @@ class SubstationApp(App):
                 "vidar_fc": row[34],
                 "extra_measurements_json": row[35],
             }
+            _previous_date, previous_summary = self._build_previous_measurement_summary(
+                snapshot
+            )
+            if not previous_summary:
+                continue
+            snapshot_map[elem_id] = snapshot
         return snapshot_map
 
     def _get_previous_operations_count_map(
@@ -27068,6 +27522,14 @@ class SubstationApp(App):
 
         if current_maintenance_id:
             normalized_current_dt = str(current_maintenance_datetime or "").strip()
+            if not normalized_current_dt:
+                cursor.execute(
+                    "SELECT date_time FROM maintenance WHERE id=?",
+                    (current_maintenance_id,),
+                )
+                current_row = cursor.fetchone()
+                if current_row:
+                    normalized_current_dt = str(current_row[0] or "").strip()
             if normalized_current_dt:
                 query += """
                   AND (
@@ -27091,15 +27553,18 @@ class SubstationApp(App):
 
         last_ops_map = {}
         for elem_id, ops_count_val, _date_time, _maintenance_id in cursor.fetchall():
-            if elem_id not in last_ops_map:
-                if include_date:
-                    last_ops_map[elem_id] = {
-                        "operations_count": ops_count_val,
-                        "date_time": _date_time,
-                        "maintenance_id": _maintenance_id,
-                    }
-                else:
-                    last_ops_map[elem_id] = ops_count_val
+            if elem_id in last_ops_map or not self._has_meaningful_measurement_value(
+                ops_count_val
+            ):
+                continue
+            if include_date:
+                last_ops_map[elem_id] = {
+                    "operations_count": ops_count_val,
+                    "date_time": _date_time,
+                    "maintenance_id": _maintenance_id,
+                }
+            else:
+                last_ops_map[elem_id] = ops_count_val
         return last_ops_map
 
     def _build_previous_measurement_summary(self, snapshot):
@@ -28856,6 +29321,9 @@ class SubstationApp(App):
             "vidar",
             "vidar_status",
             "vidar_comment",
+            "measurements_enabled",
+            "element_comments",
+            "comments",
         }
 
     def _prepare_measurement_details_payload(self, payload, exclude_keys=None):
@@ -31716,7 +32184,24 @@ class SubstationApp(App):
                         is_mv_vacuum = "μτ" in str(
                             elem_type or ""
                         ).casefold() and category_lower in {"vacuum", "κενού", "κενου"}
-                        if is_mv_oil or is_mv_sf6 or is_mv_vacuum:
+                        is_hv_oil = "υτ" in str(
+                            elem_type or ""
+                        ).casefold() and category_lower in {
+                            "oil",
+                            "ελαίου",
+                            "πτωχού ελαίου",
+                        }
+                        is_hv_sf6 = (
+                            "υτ" in str(elem_type or "").casefold()
+                            and "sf6" in category_lower
+                        )
+                        if (
+                            is_mv_oil
+                            or is_mv_sf6
+                            or is_mv_vacuum
+                            or is_hv_oil
+                            or is_hv_sf6
+                        ):
                             company_pdf_btn = Button(
                                 text="Εταιρικό PDF",
                                 size_hint_x=0.25,
@@ -32505,7 +32990,18 @@ class SubstationApp(App):
                     is_mv_vacuum = "μτ" in str(
                         elem_type or ""
                     ).casefold() and category_lower in {"vacuum", "κενού", "κενου"}
-                    if is_mv_oil or is_mv_sf6 or is_mv_vacuum:
+                    is_hv_oil = "υτ" in str(
+                        elem_type or ""
+                    ).casefold() and category_lower in {
+                        "oil",
+                        "ελαίου",
+                        "πτωχού ελαίου",
+                    }
+                    is_hv_sf6 = (
+                        "υτ" in str(elem_type or "").casefold()
+                        and "sf6" in category_lower
+                    )
+                    if is_mv_oil or is_mv_sf6 or is_mv_vacuum or is_hv_oil or is_hv_sf6:
                         company_pdf_btn = Button(
                             text="Εταιρικό PDF",
                             size_hint_x=0.32,

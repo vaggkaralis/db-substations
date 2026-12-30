@@ -186,6 +186,52 @@ def test_mv_vacuum_company_template_labels():
     assert "ΗΜΕΡΟΜΗΝΙΑ:" in text
 
 
+def test_hv_sf6_company_template_labels():
+    docs_dir = Path(__file__).resolve().parent.parent / "00_Assitive" / "docs"
+    candidates = sorted(p for p in docs_dir.glob("*150KV*.docx") if "SF6" in p.name)
+    assert candidates
+    template_path = candidates[0]
+
+    pytest.importorskip("docx")
+    from docx import Document
+    from docx.opc.exceptions import PackageNotFoundError
+
+    try:
+        document = Document(str(template_path))
+    except PackageNotFoundError:
+        pytest.skip("HV SF6 template path is not decodable in this runtime environment")
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "ΥΠΟΣΤΑΘΜΟΣ:" in text
+    assert "ΗΜΕΡΟΜΗΝΙΑ ΣΥΝΤΗΡΗΣΕΩΣ:" in text
+    assert "ΟΝΟΜΑΣΙΑ ΣΤΟΙΧΕΙΟΥ:" in text
+    assert "ΣΤΟΙΧΕΙΑ ΔΙΑΚΟΠΤΗ:" in text
+    assert "ΠΑΡΑΤΗΡΗΣΕΙΣ:" in text
+
+
+def test_hv_oil_company_template_labels():
+    docs_dir = Path(__file__).resolve().parent.parent / "00_Assitive" / "docs"
+    candidates = sorted(
+        p for p in docs_dir.glob("*150KV*.docx") if "SF6" not in p.name.upper()
+    )
+    assert candidates
+    template_path = candidates[0]
+
+    pytest.importorskip("docx")
+    from docx import Document
+    from docx.opc.exceptions import PackageNotFoundError
+
+    try:
+        document = Document(str(template_path))
+    except PackageNotFoundError:
+        pytest.skip("HV oil template path is not decodable in this runtime environment")
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "ΥΠΟΣΤΑΘΜΟΣ:" in text
+    assert "ΗΜΕΡΟΜΗΝΙΑ ΣΥΝΤΗΡΗΣΕΩΣ:" in text
+    assert "ΟΝΟΜΑΣΙΑ ΣΤΟΙΧΕΙΟΥ:" in text
+    assert "ΣΤΟΙΧΕΙΑ ΔΙΑΚΟΠΤΗ:" in text
+    assert "ΠΑΡΑΤΗΡΗΣΕΙΣ:" in text
+
+
 def test_collect_company_report_attachments(tmp_path):
     import sqlite3
 

@@ -1253,6 +1253,7 @@ def _distribute_attachments_and_register(
     created_rows: list[dict],
     maintenance_id: int,
     element_ids: Iterable[int],
+    copy_to_all_instance_folders: bool = False,
 ):
     """Copy imported maintenance attachments once into the primary instance folder.
 
@@ -1265,8 +1266,30 @@ def _distribute_attachments_and_register(
     copied_media = 0
     copied_reports = 0
     primary_instance_folder = None
+    target_folders = []
     if created_rows:
-        primary_instance_folder = created_rows[0].get("instance_folder")
+        if copy_to_all_instance_folders:
+            for row in created_rows:
+                instance_folder = row.get("instance_folder")
+                if instance_folder:
+                    normalized = os.path.normcase(os.path.abspath(instance_folder))
+                    if normalized not in {
+                        os.path.normcase(os.path.abspath(path))
+                        for path in target_folders
+                    }:
+                        target_folders.append(instance_folder)
+        else:
+            target_folders = [created_rows[0].get("instance_folder")]
+
+    for target_folder in target_folders:
+        if target_folder:
+            primary_instance_folder = target_folder
+            break
+    else:
+        primary_instance_folder = None
+
+    if not target_folders:
+        target_folders = [primary_instance_folder] if primary_instance_folder else []
 
     for src in source_paths or []:
         if not src:
@@ -1275,20 +1298,25 @@ def _distribute_attachments_and_register(
             src_path = Path(src)
             if not src_path.exists() or not src_path.is_file():
                 continue
-            if not primary_instance_folder:
-                continue
-            os.makedirs(_win_path(primary_instance_folder), exist_ok=True)
-            dest = Path(primary_instance_folder) / src_path.name
-            base = dest.stem
-            ext = dest.suffix
-            idx = 1
-            while dest.exists():
-                dest = Path(primary_instance_folder) / f"{base}_{idx}{ext}"
-                idx += 1
-            shutil.copy2(_win_path(str(src_path)), _win_path(str(dest)))
-            copied_media += 1
         except Exception:
             continue
+
+        for target_folder in target_folders:
+            if not target_folder:
+                continue
+            try:
+                os.makedirs(_win_path(target_folder), exist_ok=True)
+                dest = Path(target_folder) / src_path.name
+                base = dest.stem
+                ext = dest.suffix
+                idx = 1
+                while dest.exists():
+                    dest = Path(target_folder) / f"{base}_{idx}{ext}"
+                    idx += 1
+                shutil.copy2(_win_path(str(src_path)), _win_path(str(dest)))
+                copied_media += 1
+            except Exception:
+                continue
 
     return copied_media, copied_reports
 
@@ -2046,6 +2074,7 @@ def ensure_maintenance_folders(
     db_path: str | None = None,
     prefer_existing_paths: bool = True,
     migrate_existing_instance: bool = True,
+    copy_to_all_instance_folders: bool = False,
 ) -> dict:
     base = ensure_substation_structure(conn, substation_id, db_path=db_path)
     substation_root = base["substation_root"]
@@ -2195,7 +2224,12 @@ def ensure_maintenance_folders(
 
     try:
         copied_media, copied_reports = _distribute_attachments_and_register(
-            conn, attachment_paths or [], created_rows, maintenance_id, element_ids
+            conn,
+            attachment_paths or [],
+            created_rows,
+            maintenance_id,
+            element_ids,
+            copy_to_all_instance_folders=copy_to_all_instance_folders,
         )
     except Exception:
         copied_media = _copy_media_to_targets(attachment_paths or [], media_targets)

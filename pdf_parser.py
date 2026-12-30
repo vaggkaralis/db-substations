@@ -174,7 +174,7 @@ def parse_pdf_file(path: str) -> dict:
         sender_email – extracted from 'Από:' header block, or None
         sender_name  – extracted from 'Από:' header block, or None
         received_at  – ISO-8601 string parsed from 'Eστάλη:' header, or file mtime
-        attachment_paths – empty list
+        attachment_paths – the source PDF path
     """
     try:
         from pdfminer.high_level import extract_text
@@ -223,6 +223,27 @@ def parse_pdf_file(path: str) -> dict:
     # ------------------------------------------------------------------
     received_at = headers["received_at"]
 
+    source_path = Path(path)
+    path_month_hint = None
+    for parent in (source_path, *source_path.parents):
+        month_match = re.search(
+            r"(?<!\d)(\d{1,2})[\s_-]+(20\d{2})(?!\d)",
+            parent.name,
+            re.IGNORECASE,
+        )
+        if month_match:
+            try:
+                month = int(month_match.group(1))
+                year = int(month_match.group(2))
+                if 1 <= month <= 12:
+                    path_month_hint = f"{year:04d}-{month:02d}"
+                    received_at = datetime(
+                        year, month, 1, tzinfo=timezone.utc
+                    ).isoformat()
+                    break
+            except ValueError:
+                pass
+
     # If the Eστάλη: line had no year the parsed date defaults to the
     # current year, which may be wrong.  Try to find a complete numeric
     # date (dd/mm/yyyy) anywhere in the preamble as a higher-confidence
@@ -243,11 +264,30 @@ def parse_pdf_file(path: str) -> dict:
         except OSError:
             received_at = None
 
+    source_subject = source_path.stem
+    if not body:
+        body = source_subject
+    else:
+        body = f"{source_subject}\n{body}".strip()
+
+    filename_refs = []
+    for match in re.finditer(
+        r"(?:[ΡR]\s*[-/ ]?\s*)?(?<!\d)(\d{3,4})(?!\d)",
+        source_subject,
+        re.IGNORECASE,
+    ):
+        ref = match.group(1)
+        if ref not in filename_refs:
+            filename_refs.append(ref)
+
     return {
         "subject": subject,
         "body": body,
         "sender_email": headers["sender_email"],
         "sender_name": headers["sender_name"],
         "received_at": received_at,
-        "attachment_paths": [],
+        "attachment_paths": [str(Path(path).resolve())],
+        "_source_import_type": "pdf",
+        "_maintenance_month_hint": path_month_hint,
+        "_maintenance_element_refs": filename_refs,
     }

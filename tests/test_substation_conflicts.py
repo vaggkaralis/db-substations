@@ -2,6 +2,8 @@ import sqlite3
 
 from substation_conflicts import (
     detect_substation_conflicts,
+    get_substation_conflict_exception_details,
+    remove_substation_conflict_exception,
     set_substation_conflict_exception,
 )
 
@@ -273,6 +275,31 @@ def test_conflict_exception_suppresses_issue():
     assert all(item["key"] != issue["key"] for item in remaining)
 
 
+def test_remove_conflict_exception_restores_issue_and_removes_details():
+    conn = sqlite3.connect(":memory:")
+    _create_schema(conn)
+    conn.execute("INSERT INTO substations VALUES (1, 'Α')")
+    conn.execute(
+        "INSERT INTO elements "
+        "(id,substation_id,element_type,name,serial_number,gate,hemizygos,is_main_switch) "
+        "VALUES (1,1,'Μετασχηματιστής','T1','S1','','',0)"
+    )
+    conn.commit()
+
+    issue = detect_substation_conflicts(conn, 1)[0]
+    set_substation_conflict_exception(
+        conn, 1, issue["type"], issue["key"], issue["message"]
+    )
+    details = get_substation_conflict_exception_details(conn, 1)
+    assert details[0]["issue_key"] == issue["key"]
+
+    remove_substation_conflict_exception(conn, 1, issue["key"])
+
+    assert get_substation_conflict_exception_details(conn, 1) == []
+    remaining = detect_substation_conflicts(conn, 1)
+    assert any(item["key"] == issue["key"] for item in remaining)
+
+
 def test_split_mv_transformer_gate_allows_parent_hv_and_child_mv_gates():
     conn = sqlite3.connect(":memory:")
     _create_schema(conn)
@@ -359,6 +386,86 @@ def test_missing_serial_and_manufacture_year_are_warnings():
     assert "MV 1" in missing_year[0]["message"]
     assert "(ID 1)" in missing_year[0]["message"]
     assert missing_year[0]["severity"] == "warning"
+
+
+def test_inactive_elements_are_ignored_by_serial_and_year_checks():
+    conn = sqlite3.connect(":memory:")
+    _create_schema(conn)
+    conn.execute("INSERT INTO substations VALUES (1, 'Υποσταθμός 1')")
+    conn.executemany(
+        "INSERT INTO elements "
+        "(id,substation_id,element_type,name,serial_number,manufacture_year,"
+        "gate,hemizygos,is_main_switch,operating_status) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        [
+            (
+                1,
+                1,
+                "Διακόπτης ΜΤ",
+                "Ανενεργός 1",
+                "SHARED",
+                "",
+                "ΠΥΛΗ 1",
+                "",
+                0,
+                "Ανενεργή",
+            ),
+            (
+                2,
+                1,
+                "Διακόπτης ΜΤ",
+                "Αποσυρμένος 2",
+                "",
+                "",
+                "ΠΥΛΗ 1",
+                "",
+                0,
+                "Απόσυρση",
+            ),
+            (
+                3,
+                1,
+                "Διακόπτης ΜΤ",
+                "Ενεργός",
+                "SHARED",
+                "2020",
+                "ΠΥΛΗ 1",
+                "",
+                0,
+                "Ενεργή",
+            ),
+            (
+                4,
+                1,
+                "Διακόπτης ΜΤ",
+                "Ενεργός χωρίς στοιχεία",
+                "",
+                "",
+                "ΠΥΛΗ 1",
+                "",
+                0,
+                "Ενεργή",
+            ),
+        ],
+    )
+    conn.commit()
+
+    issues = detect_substation_conflicts(conn, 1)
+    duplicate_serial = [
+        issue for issue in issues if issue["type"] == "duplicate_serial"
+    ]
+    missing_serial = [
+        issue for issue in issues if issue["type"] == "missing_serial_number"
+    ]
+    missing_year = [
+        issue for issue in issues if issue["type"] == "missing_manufacture_year"
+    ]
+
+    assert duplicate_serial == []
+    assert len(missing_serial) == 1
+    assert "ID 4" in missing_serial[0]["message"]
+    assert len(missing_year) == 1
+    assert "ID 4" in missing_year[0]["message"]
 
 
 def test_missing_manual_is_warning():

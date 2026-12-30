@@ -1,5 +1,7 @@
 import DBrun
 import sync_service
+import json
+import os
 
 
 class _FakeConn:
@@ -92,3 +94,65 @@ def test_export_pending_changes_appends_to_daily_user_file(tmp_path, monkeypatch
         rows = [line.strip() for line in fh if line.strip()]
 
     assert len(rows) == 2
+
+
+def test_sync_has_pending_work_detects_changed_pending_file_with_same_name(
+    tmp_path, monkeypatch
+):
+    app = object.__new__(DBrun.SubstationApp)
+    app.db_path = str(tmp_path / "main.db")
+    app._pending_changes = []
+
+    sync_root = tmp_path / "sync_root"
+    pending_dir = sync_root / "inbox" / "pending"
+    logs_dir = sync_root / "logs"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    pending_file = pending_dir / "desktop_20261230_Test_User.jsonl"
+    pending_file.write_text('{"operation":"insert"}\n', encoding="utf-8")
+    stat_before = os.stat(str(pending_file))
+    fingerprint_before = {
+        "size": int(stat_before.st_size),
+        "mtime_ns": int(
+            getattr(
+                stat_before,
+                "st_mtime_ns",
+                int(stat_before.st_mtime * 1_000_000_000),
+            )
+        ),
+    }
+
+    local_tracker_path = tmp_path / "local_tracker.json"
+    local_tracker_path.write_text(
+        json.dumps(
+            {
+                pending_file.name: {
+                    "status": "accepted",
+                    **fingerprint_before,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (logs_dir / ".processed_files.json").write_text(
+        json.dumps({pending_file.name: {"status": "accepted"}}),
+        encoding="utf-8",
+    )
+
+    # Simulate appending new changes to the same daily file name.
+    pending_file.write_text(
+        '{"operation":"insert"}\n{"operation":"update"}\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        sync_service, "resolve_sync_root", lambda _db_path: str(sync_root)
+    )
+    monkeypatch.setattr(
+        sync_service,
+        "resolve_local_sync_tracker_path",
+        lambda _sync_root: str(local_tracker_path),
+    )
+
+    assert app._sync_has_pending_work() is True

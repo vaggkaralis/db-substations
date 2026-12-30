@@ -101,7 +101,7 @@ def auto_detect_no_transformer_substation(conn, substation_id):
         SELECT COUNT(*) FROM elements
         WHERE substation_id=?
             AND (element_type LIKE '%150/20%' OR element_type LIKE '%Μετασχη%')
-            AND operating_status NOT IN ('Ανενεργή', 'Αποχαιρέτηση')
+        AND COALESCE(TRIM(operating_status), '') NOT IN ('Ανενεργή', 'Απόσυρση', 'Αποχαιρέτηση')
         """,
         (int(substation_id),),
     )
@@ -159,7 +159,7 @@ def get_substation_conflict_exception_details(conn, substation_id):
     ensure_substation_conflict_exception_table(conn)
     rows = conn.execute(
         """
-        SELECT issue_type, message, created_at
+        SELECT issue_key, issue_type, message, created_at
         FROM substation_conflict_exceptions
         WHERE substation_id=?
         ORDER BY datetime(created_at) DESC, id DESC
@@ -168,12 +168,26 @@ def get_substation_conflict_exception_details(conn, substation_id):
     ).fetchall()
     return [
         {
-            "issue_type": str(row[0] or "").strip(),
-            "message": str(row[1] or "").strip(),
-            "created_at": str(row[2] or "").strip(),
+            "issue_key": str(row[0] or "").strip(),
+            "issue_type": str(row[1] or "").strip(),
+            "message": str(row[2] or "").strip(),
+            "created_at": str(row[3] or "").strip(),
         }
         for row in rows
     ]
+
+
+def remove_substation_conflict_exception(conn, substation_id, issue_key):
+    """Remove one acknowledged conflict exception."""
+    ensure_substation_conflict_exception_table(conn)
+    conn.execute(
+        """
+        DELETE FROM substation_conflict_exceptions
+        WHERE substation_id=? AND issue_key=?
+        """,
+        (int(substation_id), str(issue_key)),
+    )
+    conn.commit()
 
 
 def detect_substation_conflicts(conn, substation_id):
@@ -228,6 +242,10 @@ def detect_substation_conflicts(conn, substation_id):
             }
         )
 
+    def is_active_element(status):
+        status_value = str(status or "").strip().casefold()
+        return status_value not in {"ανενεργή", "απόσυρση", "αποχαιρέτηση"}
+
     names = {}
     serials = {}
     for row in rows:
@@ -239,7 +257,7 @@ def detect_substation_conflicts(conn, substation_id):
             gate,
             hemizygos,
             _main,
-            _status,
+            status,
             _split_mv_gates,
         ) = row
         name_value = str(name or "").strip()
@@ -248,13 +266,13 @@ def detect_substation_conflicts(conn, substation_id):
             names.setdefault(name_value.casefold(), []).append(
                 (int(elem_id), name_value, serial_value)
             )
-        if serial_value:
+        if is_active_element(status) and serial_value:
             serials.setdefault(serial_value.casefold(), []).append(
                 (int(elem_id), name_value, serial_value)
             )
 
         element_display_name = name_value or f"#{int(elem_id)}"
-        if not serial_value:
+        if is_active_element(status) and not serial_value:
             add_issue(
                 "missing_serial_number",
                 "Στοιχείο χωρίς σειριακό αριθμό",
@@ -264,7 +282,9 @@ def detect_substation_conflicts(conn, substation_id):
             )
 
         manufacture_year = manufacture_years.get(int(elem_id), "")
-        if not manufacture_year or manufacture_year == "0":
+        if is_active_element(status) and (
+            not manufacture_year or manufacture_year == "0"
+        ):
             add_issue(
                 "missing_manufacture_year",
                 "Στοιχείο χωρίς έτος κατασκευής",

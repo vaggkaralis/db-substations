@@ -184,6 +184,67 @@ def test_previous_measurement_summary_includes_previous_date_and_values():
     assert "12.5" in previous_summary
 
 
+def test_previous_measurements_skip_empty_and_later_maintenances():
+    conn = init_db(":memory:")
+    cur = conn.cursor()
+    cur.execute("INSERT INTO substations (id, name) VALUES (?, ?)", (1, "S1"))
+    cur.execute(
+        """
+        INSERT INTO elements (id, substation_id, element_type, name, breaker_category)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (11, 1, "Διακόπτης ΜΤ", "Q1", "SF6"),
+    )
+    cur.executemany(
+        """
+        INSERT INTO maintenance (id, substation_id, date_time)
+        VALUES (?, ?, ?)
+        """,
+        [
+            (2500, 1, "2026-01-05 09:00"),
+            (2600, 1, "2026-01-10 09:00"),
+            (3197, 1, "2026-01-15 09:00"),
+            (2749, 1, "2026-02-01 09:00"),
+        ],
+    )
+    cur.executemany(
+        """
+        INSERT INTO maintenance_elements (
+            maintenance_id, element_id, contact_resistance_fa_fa, operations_count,
+            data_json
+        )
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            (2500, 11, 12.5, 444, None),
+            (2600, 11, None, "", '{"measurements_enabled": true}'),
+            (2749, 11, 99.0, 999, None),
+        ],
+    )
+    conn.commit()
+
+    app = object.__new__(DBrun.SubstationApp)
+    snapshot_map = app._get_previous_measurement_snapshot_map(
+        cur,
+        [11],
+        current_maintenance_id=3197,
+    )
+    ops_map = app._get_previous_operations_count_map(
+        cur,
+        [11],
+        current_maintenance_id=3197,
+        include_date=True,
+    )
+
+    assert snapshot_map[11]["maintenance_id"] == 2500
+    assert snapshot_map[11]["cont_fa"] == 12.5
+    assert ops_map[11] == {
+        "operations_count": 444,
+        "date_time": "2026-01-05 09:00",
+        "maintenance_id": 2500,
+    }
+
+
 def test_format_previous_measurement_label_with_date_and_unit():
     app = object.__new__(DBrun.SubstationApp)
     text = app._format_previous_measurement_label(

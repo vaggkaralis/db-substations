@@ -2066,6 +2066,67 @@ def _show_existing_maintenance_import_choice_popup(
     return True
 
 
+def _find_pdf_existing_maintenance_match(app, substation_id, payload):
+    if payload.get("_source_import_type") != "pdf":
+        return None
+
+    month_hint = str(payload.get("_maintenance_month_hint") or "").strip()
+    refs = payload.get("_maintenance_element_refs") or []
+    if not month_hint or not refs:
+        return None
+
+    normalized_refs = {
+        str(ref).strip().upper().replace(" ", "").replace("-", "").replace("/", "")
+        for ref in refs
+    }
+    if not normalized_refs:
+        return None
+
+    c = app.conn.cursor()
+    c.execute(
+        """
+        SELECT DISTINCT m.id
+        FROM maintenance m
+        JOIN maintenance_elements me ON me.maintenance_id = m.id
+        JOIN elements e ON e.id = me.element_id
+        WHERE m.substation_id = ?
+          AND substr(COALESCE(m.date_time, ''), 1, 7) = ?
+        """,
+        (substation_id, month_hint),
+    )
+    maintenance_ids = [int(row[0]) for row in (c.fetchall() or [])]
+    matching_ids = set()
+    for maintenance_id in maintenance_ids:
+        c.execute(
+            "SELECT e.name FROM maintenance_elements me JOIN elements e ON e.id = me.element_id WHERE me.maintenance_id=?",
+            (maintenance_id,),
+        )
+        for (element_name,) in c.fetchall() or []:
+            digits = "".join(
+                ch for ch in re.findall(r"\d+", str(element_name or "")) if ch
+            )
+            if not digits:
+                continue
+            if any(digits == ref for ref in normalized_refs) or any(
+                digits.endswith(ref) for ref in normalized_refs
+            ):
+                matching_ids.add(maintenance_id)
+
+    if len(matching_ids) == 1:
+        maintenance_id = next(iter(matching_ids))
+        c.execute(
+            "SELECT date_time FROM maintenance WHERE id=?",
+            (maintenance_id,),
+        )
+        row = c.fetchone()
+        return {
+            "maintenance_id": maintenance_id,
+            "decision": "reuse",
+            "date_time": str(row[0] if row else "") or "",
+        }
+    return None
+
+
 def open_maintenance_from_email_payload(
     app,
     ui,
@@ -2154,6 +2215,34 @@ def open_maintenance_from_email_payload(
         return
 
     substation_id, substation_name = substation
+
+    target_maintenance_id = payload.get("_target_maintenance_id")
+    pdf_existing_match = _find_pdf_existing_maintenance_match(
+        app,
+        substation_id,
+        payload,
+    )
+    if target_maintenance_id:
+        try:
+            target_maintenance_id = int(target_maintenance_id)
+        except Exception:
+            target_maintenance_id = None
+    if target_maintenance_id:
+        c.execute(
+            "SELECT date_time FROM maintenance WHERE id=? AND substation_id=?",
+            (target_maintenance_id, substation_id),
+        )
+        target_row = c.fetchone()
+        if target_row:
+            pdf_existing_match = {
+                "maintenance_id": target_maintenance_id,
+                "decision": "reuse",
+                "date_time": str(target_row[0] or "") or "",
+            }
+    if pdf_existing_match:
+        open_maintenance_match = pdf_existing_match
+    else:
+        open_maintenance_match = None
 
     c.execute("SELECT COUNT(*) FROM elements WHERE substation_id=?", (substation_id,))
     if c.fetchone()[0] == 0:
@@ -2246,6 +2335,13 @@ def open_maintenance_from_email_payload(
             date_time_value,
         ),
         "_email_comment_preformatted": bool(payload.get("_email_comment_preformatted")),
+        "_source_import_type": payload.get("_source_import_type"),
+        "_target_maintenance_id": (
+            int(target_maintenance_id) if target_maintenance_id else None
+        ),
+        "_copy_pdf_to_all_maintenance_folders": bool(
+            payload.get("_source_import_type") == "pdf" and target_maintenance_id
+        ),
         "pending_tasks_text": "Ανοιχτή Συντήρηση",
         "_manual_substation_selection": bool(manual_substation_selection),
         "_force_new_from_email_import": bool(
@@ -2268,15 +2364,16 @@ def open_maintenance_from_email_payload(
 
     email_import_metadata = _extract_email_import_metadata(payload)
 
-    open_maintenance_match = _find_matching_open_maintenance_candidate(
-        app,
-        substation_id,
-        date_time_value,
-        payload=payload,
-        incoming_isolation_request_id=linked_isolation_request_id,
-        incoming_element_ids=element_ids,
-        isolation_matcher=find_matching_isolation_request_id,
-    )
+    if pdf_existing_match is None:
+        open_maintenance_match = _find_matching_open_maintenance_candidate(
+            app,
+            substation_id,
+            date_time_value,
+            payload=payload,
+            incoming_isolation_request_id=linked_isolation_request_id,
+            incoming_element_ids=element_ids,
+            isolation_matcher=find_matching_isolation_request_id,
+        )
 
     def _open_existing_maintenance(_instance=None):
         existing_prefill = {
