@@ -32150,7 +32150,7 @@ class SubstationApp(App):
                         S["MESSAGES"].get("ELEMENT_BREAKER_SUBSTR", "Διακόπτης")
                         in elem_type
                         and breaker_category in self.BREAKER_CATEGORIES_ALL
-                    ):
+                    ) or self._is_transformer(elem_type):
                         pdf_btn = Button(
                             text=S["MESSAGES"].get("PDF_BUTTON", "PDF"),
                             size_hint_x=0.25,
@@ -32195,12 +32195,14 @@ class SubstationApp(App):
                             "υτ" in str(elem_type or "").casefold()
                             and "sf6" in category_lower
                         )
+                        is_hv_transformer = self._is_transformer(elem_type)
                         if (
                             is_mv_oil
                             or is_mv_sf6
                             or is_mv_vacuum
                             or is_hv_oil
                             or is_hv_sf6
+                            or is_hv_transformer
                         ):
                             company_pdf_btn = Button(
                                 text="Εταιρικό PDF",
@@ -32960,7 +32962,7 @@ class SubstationApp(App):
                     S["MESSAGES"].get("ELEMENT_BREAKER_SUBSTR", "Διακόπτης")
                     in elem_type
                     and breaker_category in self.BREAKER_CATEGORIES_ALL
-                ):
+                ) or self._is_transformer(elem_type):
                     pdf_btn = Button(
                         text=S["MESSAGES"].get("PDF_BUTTON", "PDF"),
                         size_hint_x=0.32,
@@ -33001,7 +33003,15 @@ class SubstationApp(App):
                         "υτ" in str(elem_type or "").casefold()
                         and "sf6" in category_lower
                     )
-                    if is_mv_oil or is_mv_sf6 or is_mv_vacuum or is_hv_oil or is_hv_sf6:
+                    is_hv_transformer = self._is_transformer(elem_type)
+                    if (
+                        is_mv_oil
+                        or is_mv_sf6
+                        or is_mv_vacuum
+                        or is_hv_oil
+                        or is_hv_sf6
+                        or is_hv_transformer
+                    ):
                         company_pdf_btn = Button(
                             text="Εταιρικό PDF",
                             size_hint_x=0.32,

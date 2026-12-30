@@ -232,6 +232,30 @@ def test_hv_oil_company_template_labels():
     assert "ΠΑΡΑΤΗΡΗΣΕΙΣ:" in text
 
 
+def test_hv_transformer_company_template_labels():
+    docs_dir = Path(__file__).resolve().parent.parent / "00_Assitive" / "docs"
+    candidates = sorted(p for p in docs_dir.glob("*ΠΥΛΗΣ*150*.docx"))
+    assert candidates
+    template_path = candidates[0]
+
+    pytest.importorskip("docx")
+    from docx import Document
+    from docx.opc.exceptions import PackageNotFoundError
+
+    try:
+        document = Document(str(template_path))
+    except PackageNotFoundError:
+        pytest.skip(
+            "HV transformer template path is not decodable in this runtime environment"
+        )
+    text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "ΔΕΛΤΙΟ ΣΥΝΤΗΡΗΣΗΣ ΠΥΛΗΣ" in text
+    assert "ΥΠΟΣΤΑΘΜΟΣ:" in text
+    assert "ΚΑΤΑΣΚΕΥΑΣΤΗΣ:" in text
+    assert "ΑΠΑΡΙΘΜΗΤΗΣ ΣΑΤΥΦ:" in text
+    assert "ΠΑΡΑΤΗΡΗΣΕΙΣ" in text
+
+
 def test_collect_company_report_attachments(tmp_path):
     import sqlite3
 

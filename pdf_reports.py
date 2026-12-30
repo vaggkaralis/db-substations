@@ -3301,6 +3301,410 @@ def generate_hv_oil_company_report(
             pass
 
 
+def generate_hv_transformer_company_report(
+    conn,
+    maintenance_id,
+    element_id,
+    output_path,
+    template_path=None,
+):
+    """Fill the official HV 150 kV transformer-gate Word template and export a PDF."""
+    if os.name != "nt":
+        raise RuntimeError(
+            "Η μορφή εταιρικής αναφοράς Word/PDF υποστηρίζεται σε Windows."
+        )
+
+    template_path = template_path or os.path.join(
+        os.path.dirname(__file__),
+        "00_Assitive",
+        "docs",
+        "ΔΕΛΤΙΟ ΣΥΝΤΗΡΗΣΗΣ ΠΥΛΗΣ 150ΚV.docx",
+    )
+    if not os.path.isfile(template_path):
+        raise FileNotFoundError(
+            f"Δεν βρέθηκε το πρότυπο εταιρικής αναφοράς:\n{template_path}"
+        )
+
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT
+            COALESCE(NULLIF(me.work_date, ''), m.date_time),
+            s.name,
+            p.name,
+            e.name,
+            e.serial_number,
+            e.model,
+            e.manufacture_year,
+            e.voltage_level,
+            e.power_mva,
+            e.operations_count,
+            e.manufacturer,
+            em.model_name,
+            em.manufacturer,
+            em.power_mva,
+            me.element_comments,
+            me.data_json
+        FROM maintenance m
+        JOIN maintenance_elements me
+          ON me.maintenance_id = m.id AND me.element_id = ?
+        JOIN substations s ON s.id = m.substation_id
+        LEFT JOIN people p ON p.id = m.responsible_id
+        JOIN elements e ON e.id = ?
+        LEFT JOIN element_models em ON em.id = e.element_model_id
+        WHERE m.id = ?
+        """,
+        (element_id, element_id, maintenance_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        raise ValueError("Δεν βρέθηκαν στοιχεία συντήρησης ή μετασχηματιστή.")
+
+    (
+        maintenance_date,
+        substation_name,
+        _responsible_name,
+        _element_name,
+        serial_number,
+        element_model,
+        _manufacture_year,
+        voltage_level,
+        element_power_mva,
+        element_operations_count,
+        element_manufacturer,
+        model_name,
+        model_manufacturer,
+        model_power_mva,
+        element_comments,
+        data_json,
+    ) = row
+
+    payload = _normalize_company_measurements_payload(data_json)
+    maintenance_date_text = "-"
+    if maintenance_date:
+        try:
+            maintenance_date_text = datetime.strptime(
+                str(maintenance_date).strip()[:10],
+                "%Y-%m-%d",
+            ).strftime("%d/%m/%Y")
+        except Exception:
+            maintenance_date_text = str(maintenance_date).strip()
+
+    effective_manufacturer = model_manufacturer or element_manufacturer or "-"
+    effective_model = model_name or element_model or "-"
+    effective_power = _format_company_measurement_value(
+        model_power_mva
+        if _company_measurement_value_exists(model_power_mva)
+        else element_power_mva
+    )
+    effective_voltage = str(voltage_level or "").strip() or "150KV"
+
+    def _values_list(raw_value, expected_len):
+        if isinstance(raw_value, (list, tuple)):
+            values = list(raw_value)
+        elif _company_measurement_value_exists(raw_value):
+            values = [raw_value]
+        else:
+            values = []
+        while len(values) < expected_len:
+            values.append("")
+        return [
+            str(v).strip() if _company_measurement_value_exists(v) else ""
+            for v in values[:expected_len]
+        ]
+
+    insulators_checks = _values_list(payload.get("insulators_checks"), 4)
+    oil_checks = _values_list(payload.get("oil_checks"), 2)
+    terminal_connection_checks = _values_list(
+        payload.get("terminal_connection_checks"), 2
+    )
+    transformer_body_checks = _values_list(payload.get("transformer_body_checks"), 6)
+    satyf_mechanism_checks = _values_list(payload.get("satyf_mechanism_checks"), 5)
+    diverter_switch_checks = _values_list(payload.get("diverter_switch_checks"), 4)
+    transformer_node_resistance_checks = _values_list(
+        payload.get("transformer_node_resistance_checks"), 3
+    )
+    vt_checks_voltage = _values_list(payload.get("vt_checks_voltage"), 4)
+    vt_checks_current = _values_list(payload.get("vt_checks_current"), 4)
+    vt_checks_injection = _values_list(payload.get("vt_checks_injection"), 4)
+    lightning_arrester_checks = _values_list(
+        payload.get("lightning_arrester_checks"), 3
+    )
+    switch_checks_bms = _values_list(payload.get("switch_checks_bms"), 3)
+    switch_checks_voltage = _values_list(payload.get("switch_checks_voltage"), 3)
+    diverter_res = _values_list(payload.get("diverter_res"), 6)
+    silica_text = str(payload.get("silica") or "").strip()
+    satyf_counter_text = _format_company_measurement_value(
+        payload.get("satyf_counter")
+        if _company_measurement_value_exists(payload.get("satyf_counter"))
+        else element_operations_count
+    )
+    temp_fan = _extract_phase_triplet(payload.get("temp_fan"))
+    temp_alarm = _extract_phase_triplet(payload.get("temp_alarm"))
+    temp_trip = _extract_phase_triplet(payload.get("temp_trip"))
+
+    output_path = os.path.abspath(output_path)
+    os.makedirs(_fs_path(os.path.dirname(output_path)), exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="dbsub_hv_transformer_company_")
+    temp_docx = os.path.join(
+        temp_dir,
+        f"hv_transformer_{maintenance_id}_{element_id}_{uuid.uuid4().hex}.docx",
+    )
+    temp_pdf = os.path.join(
+        temp_dir,
+        f"hv_transformer_{maintenance_id}_{element_id}_{uuid.uuid4().hex}.pdf",
+    )
+    shutil.copy2(template_path, temp_docx)
+
+    try:
+        from docx import Document
+
+        document = Document(temp_docx)
+        paragraphs = list(document.paragraphs)
+
+        def _set_dual_line(index, left_label, left_value, right_label, right_value):
+            if not (0 <= index < len(paragraphs)):
+                return
+            paragraph = paragraphs[index]
+            paragraph.clear()
+            paragraph.add_run(f"{left_label} {left_value or '-'}\t")
+            paragraph.add_run(f"{right_label} {right_value or '-'}")
+
+        def _set_check_dual_line(
+            index, left_label, left_value, right_label, right_value
+        ):
+            if not (0 <= index < len(paragraphs)):
+                return
+            paragraph = paragraphs[index]
+            paragraph.clear()
+            left_text = str(left_value or "").strip()
+            right_text = str(right_value or "").strip()
+            paragraph.add_run(f"{left_label} {left_text}".rstrip())
+            paragraph.add_run("\t")
+            paragraph.add_run(f"{right_label} {right_text}".rstrip())
+
+        def _set_check_line(index, label, value):
+            if not (0 <= index < len(paragraphs)):
+                return
+            paragraph = paragraphs[index]
+            paragraph.clear()
+            value_text = str(value or "").strip()
+            paragraph.add_run(f"{label} {value_text}".rstrip())
+
+        _set_dual_line(
+            1,
+            "ΥΠΟΣΤΑΘΜΟΣ:",
+            substation_name or "-",
+            "ΚΑΤΑΣΚΕΥΑΣΤΗΣ:",
+            effective_manufacturer,
+        )
+        _set_dual_line(
+            3, "ΗΜΕΡΟΜΗΝΙΑ:", maintenance_date_text, "ΤΥΠΟΣ:", effective_model
+        )
+        _set_dual_line(
+            5, "ΙΣΧΥΣ:", effective_power, "ΑΡΙΘΜΟΣ ΣΕΙΡΑΣ:", serial_number or "-"
+        )
+        _set_dual_line(
+            7, "ΤΑΣΗ:", effective_voltage, "ΑΠΑΡΙΘΜΗΤΗΣ ΣΑΤΥΦ:", satyf_counter_text
+        )
+
+        _set_check_dual_line(
+            10,
+            "-ΕΛΕΓΧΟΣ ΓΙΑ ΘΡΑΥΣΗ",
+            insulators_checks[0],
+            "-ΕΛΕΓΧΟΣ ΔΙΑΡΡΟΩΝ ΕΛΑΙΟΥ",
+            transformer_body_checks[0],
+        )
+        _set_check_dual_line(
+            11,
+            "-ΔΙΑΡΡΟΕΣ",
+            insulators_checks[1],
+            "-ΣΤΕΓΑΝΟΠΟΙΗΣΗ",
+            transformer_body_checks[1],
+        )
+        _set_check_dual_line(
+            12,
+            "-ΚΑΘΑΡΙΣΜΟΣ",
+            insulators_checks[2],
+            "-ΚΑΘΑΡΙΣΜΟΣ",
+            transformer_body_checks[2],
+        )
+        _set_check_dual_line(
+            13,
+            "-ΑΚΙΔΕΣ",
+            insulators_checks[3],
+            "-ΕΛΕΓΧΟΣ ΑΝΑΚΟΥΦΙΣΤΙΚΩΝ ΒΑΛ",
+            transformer_body_checks[3],
+        )
+        _set_check_line(14, "-ΕΛΕΓΧΟΣ ΠΡΕΣΣΟΣΤΑΤΙΚΩΝ", transformer_body_checks[4])
+        _set_check_dual_line(
+            15, "2.ΛΑΔΙΑ Μ/Σ", "", "- ΕΛΕΓΧΟΣ BUCHOLZ", transformer_body_checks[5]
+        )
+        _set_check_dual_line(
+            16,
+            "-ΕΛΕΓΧΟΣ ΣΤΑΘΜΗΣ ΕΛΑΙΟΥ",
+            oil_checks[0],
+            "- ΈΛΕΓΧΟΣ ΘΕΡΜΟΣΤΟΙΧΕΙΩΝ",
+            "",
+        )
+        _set_check_line(17, "-ΣΥΜΠΛΗΡΩΣΗ ΕΛΑΙΟΥ", oil_checks[1])
+        _set_check_line(18, "-ΣΙΛΙΚΑ", silica_text)
+        _set_check_line(21, "-ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΗΣ ΚΟΧΛΙΩΝ", terminal_connection_checks[0])
+        _set_check_line(
+            22, "-ΕΛΕΓΧΟΣ ΕΥΚΑΜΠΤΩΝ ΣΥΝΔΕΣΜΩΝ", terminal_connection_checks[1]
+        )
+        _set_check_line(
+            25, "-ΕΛΕΓΧΟΣ ΑΞΟΝΩΝ ΜΕΤΑΔΟΣΗΣ ΚΙΝΗΣΗΣ", satyf_mechanism_checks[0]
+        )
+        _set_check_line(26, "-ΚΑΘΑΡΙΣΜΟΣ, ΛΙΠΑΝΣΗ ΑΡΘΡΩΣΕΩΝ", satyf_mechanism_checks[1])
+        _set_check_line(
+            27, "-ΚΑΘΑΡΙΣΜΟΣ, ΛΙΠΑΝΣΗ ΟΔΟΝΤΩΤΩΝ ΤΡΟΧΩΝ", satyf_mechanism_checks[2]
+        )
+        _set_check_line(28, "-ΔΟΚΙΜΑΣΤΙΚΟΙ ΧΕΙΡΙΣΜΟΙ", satyf_mechanism_checks[3])
+        _set_check_line(
+            29, "-ΕΛΕΓΧΟΣ ΡΩΓΜΩΝ ΣΤΟ ΧΩΡΟ ΤΟΥ DIVERTER", satyf_mechanism_checks[4]
+        )
+        _set_check_line(32, "-ΕΛΕΓΧΟΣ ΕΠΑΦΩΝ", diverter_switch_checks[0])
+        _set_check_line(33, "-ΣΥΣΦΙΞΕΙΣ", diverter_switch_checks[1])
+        _set_check_line(34, "-ΑΛΛΑΓΗ ΛΑΔΙΩΝ", diverter_switch_checks[2])
+        _set_check_line(
+            35, "-ΕΛΕΓΧΟΣ ALARM ΧΑΜΗΛΗΣ ΣΤΑΘΜΗΣ ΛΑΔΙΟΥ", diverter_switch_checks[3]
+        )
+        _set_check_line(39, "-ΚΑΘΑΡΙΣΜΟΣ", transformer_node_resistance_checks[0])
+        _set_check_line(40, "-ΜΕΤΡΗΣΗ (Ω)", transformer_node_resistance_checks[1])
+        _set_check_line(41, "-ΣΥΣΦΙΞΕΙΣ", transformer_node_resistance_checks[2])
+
+        if len(document.tables) >= 1:
+            temp_table = document.tables[0]
+            temp_rows = [temp_fan, temp_alarm, temp_trip]
+            for row_idx, values in enumerate(temp_rows, start=1):
+                if row_idx >= len(temp_table.rows):
+                    break
+                for col_idx in range(1, min(4, len(temp_table.rows[row_idx].cells))):
+                    value = values[col_idx - 1] if col_idx - 1 < len(values) else ""
+                    temp_table.rows[row_idx].cells[col_idx].text = value or ""
+
+        if len(document.tables) >= 2 and len(document.tables[1].rows) >= 2:
+            diverter_table = document.tables[1]
+            diverter_table.rows[1].cells[
+                0
+            ].text = f"H1-1: {diverter_res[0] or '-'}\nH1-2: {diverter_res[1] or '-'}"
+            diverter_table.rows[1].cells[
+                1
+            ].text = f"H2-1: {diverter_res[2] or '-'}\nH2-2: {diverter_res[3] or '-'}"
+            diverter_table.rows[1].cells[
+                2
+            ].text = f"H3-1: {diverter_res[4] or '-'}\nH3-2: {diverter_res[5] or '-'}"
+
+        def _fill_group_cell(cell, heading, labels, values):
+            lines = [heading]
+            for label, value in zip(labels, values):
+                value_text = str(value or "").strip()
+                lines.append(f"-{label}: {value_text}" if value_text else f"-{label}")
+            cell.text = "\n".join(lines)
+
+        if len(document.tables) >= 4 and len(document.tables[3].rows) >= 2:
+            group_table = document.tables[3]
+            _fill_group_cell(
+                group_table.rows[0].cells[0],
+                "8. Μ/Σ ΤΑΣΕΩΣ",
+                [
+                    "ΟΠΤΙΚΟΣ ΕΛΕΓΧΟΣ",
+                    "ΕΛΕΓΧΟΣ ΔΙΑΡΡΟΩΝ",
+                    "ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΕΩΝ",
+                    "ΕΛΕΓΧΟΣ ΑΝΤΙΣΤΑΣΗΣ ΜΟΝΩΣΗΣ",
+                ],
+                vt_checks_voltage,
+            )
+            _fill_group_cell(
+                group_table.rows[0].cells[1],
+                "9. Μ/Σ ΕΝΤΑΣΕΩΣ",
+                [
+                    "ΟΠΤΙΚΟΣ ΕΛΕΓΧΟΣ",
+                    "ΕΛΕΓΧΟΣ ΔΙΑΡΡΟΩΝ",
+                    "ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΕΩΝ",
+                    "ΕΛΕΓΧΟΣ ΑΝΤΙΣΤΑΣΗΣ ΜΟΝΩΣΗΣ",
+                ],
+                vt_checks_current,
+            )
+            _fill_group_cell(
+                group_table.rows[1].cells[0],
+                "10. Μ/Σ ΕΓΧΥΣΕΩΣ",
+                [
+                    "ΟΠΤΙΚΟΣ ΕΛΕΓΧΟΣ",
+                    "ΕΛΕΓΧΟΣ ΔΙΑΡΡΟΩΝ",
+                    "ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΕΩΝ",
+                    "ΕΛΕΓΧΟΣ ΑΝΤΙΣΤΑΣΗΣ ΜΟΝΩΣΗΣ",
+                ],
+                vt_checks_injection,
+            )
+            _fill_group_cell(
+                group_table.rows[1].cells[1],
+                "11. ΑΛΕΞΙΚΕΡΑΥΝΑ",
+                [
+                    "ΟΠΤΙΚΟΣ ΕΛΕΓΧΟΣ",
+                    "ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΕΩΝ",
+                    "ΕΛΕΓΧΟΣ ΑΝΤΙΣΤΑΣΗΣ ΜΟΝΩΣΗΣ",
+                ],
+                lightning_arrester_checks,
+            )
+
+        if len(document.tables) >= 5 and len(document.tables[4].rows) >= 1:
+            switch_table = document.tables[4]
+            _fill_group_cell(
+                switch_table.rows[0].cells[0],
+                "12. Α/Ζ ΒΜΣ",
+                [
+                    "ΟΠΤΙΚΟΣ ΕΛΕΓΧΟΣ",
+                    "ΚΑΘΑΡΙΣΜΟΣ, ΛΙΠΑΝΣΗ",
+                    "ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΕΩΝ",
+                ],
+                switch_checks_bms,
+            )
+            _fill_group_cell(
+                switch_table.rows[0].cells[1],
+                "13. Α/Ζ ΤΑΣΕΩΣ",
+                [
+                    "ΟΠΤΙΚΟΣ ΕΛΕΓΧΟΣ",
+                    "ΚΑΘΑΡΙΣΜΟΣ, ΛΙΠΑΝΣΗ",
+                    "ΕΛΕΓΧΟΣ ΣΥΣΦΙΞΕΩΝ",
+                ],
+                switch_checks_voltage,
+            )
+
+        if len(paragraphs) > 44:
+            comments_paragraph = paragraphs[44]
+            comments_paragraph.clear()
+            label_run = comments_paragraph.add_run("ΠΑΡΑΤΗΡΗΣΕΙΣ:")
+            label_run.bold = True
+            if str(element_comments or "").strip():
+                comments_paragraph.add_run(f" {str(element_comments).strip()}")
+            _trim_hv_comment_tail(
+                paragraphs,
+                45,
+                has_comments=bool(str(element_comments or "").strip()),
+            )
+
+        document.save(temp_docx)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Αποτυχία συμπλήρωσης πεδίων ΥΤ πύλης με python-docx: {str(exc)}"
+        ) from exc
+
+    try:
+        return _export_company_docx_to_pdf(
+            temp_docx,
+            temp_pdf,
+            output_path,
+            "Το Microsoft Word δεν δημιούργησε το προσωρινό εταιρικό ΥΤ πύλης PDF.",
+        )
+    finally:
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
 def generate_mv_vacuum_company_report(
     conn,
     maintenance_id,

@@ -1814,7 +1814,7 @@ def generate_pdf_report(app, maintenance_id, element_id, element_name):
 def _get_breaker_company_pdf_flags(app, element_id):
     cursor = app.conn.cursor()
     cursor.execute(
-        "SELECT element_type, breaker_category FROM elements WHERE id=?",
+        "SELECT element_type, breaker_category, voltage_level FROM elements WHERE id=?",
         (element_id,),
     )
     row = cursor.fetchone()
@@ -1825,10 +1825,21 @@ def _get_breaker_company_pdf_flags(app, element_id):
     breaker_category = (
         row[1] if isinstance(row, (tuple, list)) else row["breaker_category"]
     )
+    voltage_level = row[2] if isinstance(row, (tuple, list)) else row["voltage_level"]
     element_type_lower = str(element_type or "").casefold()
     category_lower = str(breaker_category or "").strip().casefold()
+    voltage_lower = str(voltage_level or "").strip().casefold()
     is_mv = "μτ" in element_type_lower or " mv " in f" {element_type_lower} "
     is_hv = "υτ" in element_type_lower or " hv " in f" {element_type_lower} "
+    is_transformer = (
+        "μετασχηματιστ" in element_type_lower or "transformer" in element_type_lower
+    )
+    is_hv_transformer = is_transformer and (
+        is_hv
+        or "150" in voltage_lower
+        or "150kv" in voltage_lower
+        or "150 kv" in voltage_lower
+    )
     is_oil = category_lower in {"oil", "ελαίου", "πτωχού ελαίου"}
     is_sf6 = "sf6" in category_lower
     is_vacuum = category_lower in {"vacuum", "κενού", "κενου"}
@@ -1838,6 +1849,7 @@ def _get_breaker_company_pdf_flags(app, element_id):
         "is_mv_vacuum": is_mv and is_vacuum,
         "is_hv_oil": is_hv and is_oil,
         "is_hv_sf6": is_hv and is_sf6,
+        "is_hv_transformer": is_hv_transformer,
     }
 
 
@@ -1901,6 +1913,11 @@ def _resolve_company_pdf_execution(app, element_id):
 
         template_name = "ΔΕΛΤΙΟ ΣΥΝΤΗΡΗΣΗΣ  ΔΙΑΚΟΠΤΗ SF6 150KV.docx"
         generate_pdf = generate_hv_sf6_company_report
+    elif flags["is_hv_transformer"]:
+        from pdf_reports import generate_hv_transformer_company_report
+
+        template_name = "ΔΕΛΤΙΟ ΣΥΝΤΗΡΗΣΗΣ ΠΥΛΗΣ 150ΚV.docx"
+        generate_pdf = generate_hv_transformer_company_report
     else:
         return (flags, None, None)
 
@@ -2134,7 +2151,7 @@ def generate_mv_company_report(
     *,
     allow_existing=False,
 ):
-    """Generate the appropriate company PDF for supported MV/HV breakers."""
+    """Generate the appropriate company PDF for supported MV/HV elements."""
     try:
         element_flags, generate_company_pdf, template_path = (
             _resolve_company_pdf_execution(app, element_id)
@@ -2142,7 +2159,7 @@ def generate_mv_company_report(
         if not element_flags or not generate_company_pdf or not template_path:
             show_message_popup(
                 S["TITLES"].get("ERROR", "Σφάλμα"),
-                "Η εταιρική αναφορά PDF δεν έχει υλοποιηθεί για αυτόν τον τύπο διακόπτη.",
+                "Η εταιρική αναφορά PDF δεν έχει υλοποιηθεί για αυτόν τον τύπο στοιχείου.",
             )
             return None
 
@@ -2276,7 +2293,7 @@ def generate_mv_oil_company_reports_for_maintenance(app, maintenance_id):
 
 
 def generate_mv_company_reports_for_maintenance(app, maintenance_id):
-    """Generate company reports for all supported MV/HV breakers."""
+    """Generate company reports for all supported MV/HV company-template elements."""
     cursor = app.conn.cursor()
     cursor.execute(
         """
@@ -2299,7 +2316,7 @@ def generate_mv_company_reports_for_maintenance(app, maintenance_id):
     if not candidates:
         show_message_popup(
             "Εταιρικές Αναφορές",
-            "Δεν υπάρχουν υποστηριζόμενοι διακόπτες ΜΤ/ΥΤ σε αυτή τη συντήρηση.",
+            "Δεν υπάρχουν υποστηριζόμενα στοιχεία ΜΤ/ΥΤ σε αυτή τη συντήρηση.",
         )
         return
 
@@ -2319,7 +2336,7 @@ def generate_mv_company_reports_for_maintenance(app, maintenance_id):
         except Exception as exc:
             failed.append(f"{element_name}: {exc}")
 
-    message = f"Δημιουργήθηκαν {generated} εταιρικές αναφορές διακοπτών ΜΤ/ΥΤ."
+    message = f"Δημιουργήθηκαν {generated} εταιρικές αναφορές στοιχείων ΜΤ/ΥΤ."
     if failed:
         message += "\n\nΑποτυχίες:\n" + "\n".join(failed[:10])
     show_message_popup("Εταιρικές Αναφορές", message)
@@ -2332,7 +2349,7 @@ def ensure_mv_company_reports_for_maintenance(
     force_regenerate=False,
     element_ids=None,
 ):
-    """Generate company PDFs for supported MV/HV breakers before email attachment."""
+    """Generate company PDFs for supported MV/HV elements before email attachment."""
     cursor = app.conn.cursor()
     query = """
         SELECT DISTINCT e.id, e.name, e.gate
